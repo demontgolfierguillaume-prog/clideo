@@ -24,7 +24,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.URI;
 import java.text.SimpleDateFormat;
-import java.util.ArrayDeque;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashSet;
@@ -34,6 +35,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 
 public final class DownloadService extends Service {
     static final String OPEN_DOWNLOADS = "fr.video.mobile.OPEN_DOWNLOADS";
@@ -43,28 +45,151 @@ public final class DownloadService extends Service {
 
     // Service callbacks, listeners and queue state are all confined to the main thread.
     private static final Set<Runnable> listeners = new LinkedHashSet<>();
+    enum State { WAITING, RUNNING, PAUSED, CANCELLING, DONE, FAILED, CANCELLED }
+    record Row(String id, String title, String detail, State state) {}
+
+    private static DownloadService service;
+    private static final List<Row> history = new ArrayList<>();
+    private static List<Row> rows = new ArrayList<>();
     private static List<String> progress = new ArrayList<>();
     private static String lastResult = "";
     private static long libraryRevision;
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService workers = Executors.newFixedThreadPool(PARALLEL_LIMIT);
-    private final ArrayDeque<Job> waiting = new ArrayDeque<>();
-    private final Set<Job> running = new LinkedHashSet<>();
+    private final ExecutorService workers = Executors.newCachedThreadPool();
+    private final Semaphore slots = new Semaphore(PARALLEL_LIMIT, true);
+    private final Map<String, Job> jobs = new LinkedHashMap<>();
     private int latestStart;
     private PowerManager.WakeLock wakeLock;
 
-    private static final class Job {
+    private static final class Job implements MediaTransfer.Control {
+        final String id = UUID.randomUUID().toString();
         final String title;
         final MediaTransfer.Source video;
         final List<MediaTransfer.Source> subtitles;
+        final Semaphore slots;
+        State state = State.WAITING;
         String stage = "Connexion…";
+        boolean started;
+        boolean holdsSlot; // Worker thread only.
+        volatile long pauses;
+        private boolean permitted;
+        private boolean aborted;
+        private boolean committing;
+        private Thread thread;
 
-        Job(String title, MediaTransfer.Source video, List<MediaTransfer.Source> subtitles) {
+        Job(String title, MediaTransfer.Source video, List<MediaTransfer.Source> subtitles,
+                Semaphore slots) {
             this.title = title;
             this.video = video;
             this.subtitles = subtitles;
+            this.slots = slots;
         }
+
+        synchronized boolean suspend() {
+            if (committing) return false;
+            permitted = false;
+            pauses++;
+            return true;
+        }
+
+        synchronized void allow() {
+            permitted = true;
+            notifyAll();
+        }
+
+        synchronized boolean abort() {
+            if (committing) return false;
+            aborted = true;
+            if (thread != null) thread.interrupt();
+            notifyAll();
+            return true;
+        }
+
+        synchronized void setThread(Thread worker) { thread = worker; }
+
+        @Override
+        public synchronized void checkCancelled() throws IOException {
+            if (aborted || Thread.currentThread().isInterrupted()) throw cancelled();
+        }
+
+        @Override
+        public long pauses() { return pauses; }
+
+        @Override
+        public void checkpoint() throws IOException {
+            try {
+                for (;;) {
+                    synchronized (this) {
+                        checkCancelled();
+                        while (!permitted) {
+                            releaseSlot();
+                            wait();
+                            checkCancelled();
+                        }
+                        if (holdsSlot) return;
+                    }
+                    slots.acquire();
+                    holdsSlot = true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw cancelled();
+            }
+        }
+
+        void beginCommit() throws IOException {
+            for (;;) {
+                checkpoint();
+                synchronized (this) {
+                    checkCancelled();
+                    if (permitted) {
+                        committing = true;
+                        return;
+                    }
+                }
+            }
+        }
+
+        void releaseSlot() {
+            if (!holdsSlot) return;
+            holdsSlot = false;
+            slots.release();
+        }
+
+        private static IOException cancelled() {
+            return new IOException("Téléchargement annulé.");
+        }
+    }
+
+    static List<Row> rows() { return rows; }
+
+    static void pause(String id) {
+        if (service != null) service.change(id, State.PAUSED);
+    }
+
+    static void resume(String id) {
+        if (service != null) service.change(id, State.WAITING);
+    }
+
+    static void cancel(String id) {
+        if (service != null) service.change(id, State.CANCELLING);
+    }
+
+    private void change(String id, State next) {
+        Job job = jobs.get(id);
+        if (job == null) return;
+        if (next == State.PAUSED && (job.state == State.RUNNING || job.state == State.WAITING)) {
+            if (!job.suspend()) return;
+            job.state = State.PAUSED;
+        } else if (next == State.WAITING && job.state == State.PAUSED) {
+            job.state = State.WAITING;
+        } else if (next == State.CANCELLING && job.state != State.CANCELLING) {
+            if (!job.abort()) return;
+            job.state = State.CANCELLING;
+            if (!job.started) finish(job, State.CANCELLED, "");
+        }
+        startWaiting();
     }
 
     static void enqueue(Context context, String title, MediaTransfer.Source video,
@@ -108,6 +233,7 @@ public final class DownloadService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        service = this;
         NotificationChannel channel = new NotificationChannel(CHANNEL, "Téléchargements en cours",
             NotificationManager.IMPORTANCE_LOW);
         getSystemService(NotificationManager.class).createNotificationChannel(channel);
@@ -123,25 +249,36 @@ public final class DownloadService extends Service {
             ArrayList<Bundle> tracks = intent.getParcelableArrayListExtra("tracks");
             List<MediaTransfer.Source> subtitles = new ArrayList<>();
             for (Bundle track : tracks) subtitles.add(unpack(track));
-            waiting.add(new Job(intent.getStringExtra("title"), unpack(intent.getBundleExtra("video")), subtitles));
+            Job job = new Job(intent.getStringExtra("title"), unpack(intent.getBundleExtra("video")), subtitles, slots);
+            jobs.put(job.id, job);
         }
         startWaiting();
         return START_NOT_STICKY;
     }
 
+    private int count(State state) {
+        int count = 0;
+        for (Job job : jobs.values()) if (job.state == state) count++;
+        return count;
+    }
+
     private void startWaiting() {
-        while (running.size() < PARALLEL_LIMIT && !waiting.isEmpty()) {
-            Job job = waiting.remove();
-            running.add(job);
-            workers.execute(() -> transfer(job));
+        int active = count(State.RUNNING);
+        for (Job job : jobs.values()) {
+            if (active >= PARALLEL_LIMIT) break;
+            if (job.state != State.WAITING) continue;
+            active++;
+            job.state = State.RUNNING;
+            job.allow();
+            if (!job.started) {
+                job.started = true;
+                workers.execute(() -> transfer(job));
+            }
         }
+        if (active > 0 && !wakeLock.isHeld()) wakeLock.acquire();
+        if (active == 0 && wakeLock.isHeld()) wakeLock.release();
         publish();
-        if (running.isEmpty()) {
-            if (wakeLock.isHeld()) wakeLock.release();
-            stopSelfResult(latestStart);
-        } else if (!wakeLock.isHeld()) {
-            wakeLock.acquire();
-        }
+        if (jobs.isEmpty()) stopSelfResult(latestStart);
     }
 
     private Notification notification() {
@@ -149,12 +286,13 @@ public final class DownloadService extends Service {
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent tap = PendingIntent.getActivity(this, 0, open,
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        String summary = running.size() + " en cours";
-        if (!waiting.isEmpty()) summary += " · " + waiting.size() + " en attente";
-        if (running.size() == 1 && waiting.isEmpty()) {
-            Job job = running.iterator().next();
-            summary = job.title + " · " + job.stage;
-        }
+        int active = count(State.RUNNING);
+        int waiting = count(State.WAITING);
+        int paused = count(State.PAUSED);
+        String summary = active + " en cours";
+        if (waiting > 0) summary += " · " + waiting + " en attente";
+        if (paused > 0) summary += " · " + paused + " en pause";
+        if (count(State.CANCELLING) > 0) summary += " · Annulation…";
         return new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Téléchargements Clideo")
@@ -162,36 +300,54 @@ public final class DownloadService extends Service {
             .setContentIntent(tap)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .setProgress(0, 0, true)
+            .setProgress(0, 0, active > 0)
             .build();
     }
 
     private void publish() {
-        List<String> lines = new ArrayList<>();
-        for (Job job : running) lines.add(job.title + " · " + job.stage);
-        for (Job job : waiting) lines.add(job.title + " · En attente");
-        progress = lines;
+        List<Row> snapshot = new ArrayList<>();
+        List<String> active = new ArrayList<>();
+        for (Job job : jobs.values()) {
+            snapshot.add(new Row(job.id, job.title, job.stage, job.state));
+            if (job.state == State.RUNNING || job.state == State.WAITING) active.add(job.title);
+        }
+        snapshot.addAll(history);
+        rows = java.util.Collections.unmodifiableList(snapshot);
+        progress = active;
         for (Runnable listener : new ArrayList<>(listeners)) listener.run();
-        if (!lines.isEmpty()) getSystemService(NotificationManager.class)
-            .notify(NOTIFICATION_ID, notification());
+        if (!jobs.isEmpty()) getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification());
     }
 
     private void stage(Job job, String message) {
         main.post(() -> {
-            if (!running.contains(job)) return;
+            if (jobs.get(job.id) != job || job.state == State.CANCELLING) return;
             job.stage = message;
             publish();
         });
     }
 
+    private void finish(Job job, State state, String detail) {
+        jobs.remove(job.id);
+        history.add(0, new Row(job.id, job.title, detail, state));
+        if (history.size() > 20) history.remove(history.size() - 1);
+        if (state == State.DONE) libraryRevision++;
+        lastResult = switch (state) {
+            case DONE -> "Enregistré · " + job.title;
+            case CANCELLED -> "Annulé · " + job.title;
+            default -> "Échec · " + job.title;
+        };
+    }
+
     private void transfer(Job job) {
-        MediaTransfer transfer = new MediaTransfer(uri -> CookieManager.getInstance().getCookie(uri.toString()));
+        job.setThread(Thread.currentThread());
+        MediaTransfer transfer = new MediaTransfer(
+            uri -> CookieManager.getInstance().getCookie(uri.toString()), job);
         String base = job.title + " " + new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT)
             .format(new Date()) + "-" + UUID.randomUUID().toString().substring(0, 8);
         List<Uri> files = new ArrayList<>();
         File[] transport = new File[1];
         long[] lastUpdate = {0};
-        String resultMessage;
+        String detail;
         boolean saved = false;
         try {
             MediaTransfer.Result result = transfer.save(job.video, file -> {
@@ -213,7 +369,7 @@ public final class DownloadService extends Service {
                 Uri uri = createPendingFile(base, new MediaTransfer.Result("mp4", "video/mp4", ""), files);
                 try (var descriptor = getContentResolver().openFileDescriptor(uri, "rw")) {
                     if (descriptor == null) throw new IOException("Impossible de créer le MP4.");
-                    TsToMp4.copy(transport[0], descriptor.getFileDescriptor());
+                    TsToMp4.copy(transport[0], descriptor.getFileDescriptor(), job);
                 }
             }
             if (!job.subtitles.isEmpty()) stage(job, "Enregistrement des sous-titres…");
@@ -221,7 +377,7 @@ public final class DownloadService extends Service {
                 String name = job.subtitles.size() == 1 ? base : base + "." + (i + 1);
                 transfer.save(job.subtitles.get(i), file -> pendingFile(name, file, files), ignored -> {});
             }
-            if (Thread.currentThread().isInterrupted()) throw new IOException("Téléchargement interrompu.");
+            job.beginCommit();
             ContentValues visible = new ContentValues();
             visible.put(MediaStore.Downloads.IS_PENDING, 0);
             // Publish subtitles before the video becomes visible in the library.
@@ -231,24 +387,25 @@ public final class DownloadService extends Service {
                 }
             }
             saved = true;
-            resultMessage = "Enregistré · " + job.title
-                + (result.quality().isEmpty() ? "" : " · " + result.quality());
+            detail = result.quality();
         } catch (IOException | RuntimeException e) {
             for (Uri uri : files) {
                 try { getContentResolver().delete(uri, null, null); }
                 catch (RuntimeException ignored) {}
             }
-            resultMessage = "Échec · " + job.title
-                + (e.getLocalizedMessage() == null ? "" : " · " + e.getLocalizedMessage());
+            detail = e.getLocalizedMessage() == null ? "" : e.getLocalizedMessage();
         } finally {
             if (transport[0] != null) transport[0].delete();
+            job.setThread(null);
+            job.releaseSlot();
         }
-        final String message = resultMessage;
+        final String message = detail;
         final boolean libraryChanged = saved;
         main.post(() -> {
-            if (!running.remove(job)) return;
-            lastResult = message;
-            if (libraryChanged) libraryRevision++;
+            if (jobs.get(job.id) != job) return;
+            State state = job.state == State.CANCELLING ? State.CANCELLED
+                : libraryChanged ? State.DONE : State.FAILED;
+            finish(job, state, state == State.CANCELLED ? "" : message);
             startWaiting();
         });
     }
@@ -280,8 +437,11 @@ public final class DownloadService extends Service {
 
     @Override
     public void onDestroy() {
-        waiting.clear();
-        running.clear();
+        if (service == this) service = null;
+        for (Job job : new ArrayList<>(jobs.values())) {
+            job.abort();
+            finish(job, State.CANCELLED, "");
+        }
         workers.shutdownNow();
         if (wakeLock.isHeld()) wakeLock.release();
         stopForeground(STOP_FOREGROUND_REMOVE);

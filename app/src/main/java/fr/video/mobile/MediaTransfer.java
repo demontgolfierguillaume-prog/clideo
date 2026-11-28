@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.LongConsumer;
+
 
 final class MediaTransfer {
     record Source(URI uri, String referrer, String userAgent, String kind) {}
@@ -26,10 +26,25 @@ final class MediaTransfer {
         OutputStream open(Result result) throws IOException;
     }
 
+    interface Control {
+        default void checkCancelled() throws IOException {
+            if (Thread.currentThread().isInterrupted()) throw new IOException("Téléchargement annulé.");
+        }
+
+        default void checkpoint() throws IOException { checkCancelled(); }
+        default long pauses() { return 0; }
+    }
+
     private final Function<URI, String> cookies;
+    private final Control control;
 
     MediaTransfer(Function<URI, String> cookies) {
+        this(cookies, new Control() {});
+    }
+
+    MediaTransfer(Function<URI, String> cookies, Control control) {
         this.cookies = cookies;
+        this.control = control;
     }
 
     static boolean https(URI uri) {
@@ -68,15 +83,16 @@ final class MediaTransfer {
         return output.toByteArray();
     }
 
-    private static long copy(InputStream input, OutputStream output, LongConsumer progress) throws IOException {
+    private long copySegment(InputStream input, OutputStream output) throws IOException {
         byte[] buffer = new byte[65_536];
         long total = 0;
-        int count;
-        while ((count = input.read(buffer)) != -1) {
-            if (Thread.currentThread().isInterrupted()) throw new IOException("Téléchargement annulé.");
+        for (;;) {
+            control.checkCancelled();
+            int count = input.read(buffer);
+            if (count < 0) break;
+            control.checkCancelled();
             output.write(buffer, 0, count);
             total += count;
-            if (progress != null) progress.accept(total);
         }
         return total;
     }
@@ -94,6 +110,12 @@ final class MediaTransfer {
     }
 
     private HttpURLConnection connect(Source source, URI uri, long deadline) throws IOException {
+        return connect(source, uri, deadline, 0, null);
+    }
+
+    private HttpURLConnection connect(Source source, URI uri, long deadline,
+                                      long offset, String validator) throws IOException {
+        control.checkpoint();
         for (int redirects = 0; redirects < 8; redirects++) {
             if (Thread.currentThread().isInterrupted()) throw new IOException("Téléchargement interrompu.");
             if (!https(uri)) throw new IOException("Adresse HTTPS non valide.");
@@ -102,6 +124,11 @@ final class MediaTransfer {
             connection.setConnectTimeout(deadline == 0 ? 20_000 : probeTimeout(deadline));
             connection.setReadTimeout(deadline == 0 ? 30_000 : probeTimeout(deadline));
             connection.setRequestProperty("User-Agent", source.userAgent());
+            if (deadline == 0) connection.setRequestProperty("Accept-Encoding", "identity");
+            if (offset > 0) {
+                connection.setRequestProperty("Range", "bytes=" + offset + "-");
+                if (validator != null) connection.setRequestProperty("If-Range", validator);
+            }
             if (!source.referrer().isEmpty()) {
                 connection.setRequestProperty("Referer", source.referrer());
             }
@@ -109,7 +136,7 @@ final class MediaTransfer {
             if (cookie != null && !cookie.isEmpty()) connection.setRequestProperty("Cookie", cookie);
             try {
                 int status = connection.getResponseCode();
-                if (status == 200) return connection;
+                if (status == (offset > 0 ? 206 : 200)) return connection;
                 if (status >= 300 && status < 400) {
                     String location = connection.getHeaderField("Location");
                     if (location != null) {
@@ -128,6 +155,7 @@ final class MediaTransfer {
     }
 
     Result save(Source source, Destination destination, Consumer<String> progress) throws IOException {
+        long connectedAtPause = control.pauses();
         HttpURLConnection connection = connect(source, source.uri());
         try (var input = new BufferedInputStream(connection.getInputStream())) {
             String contentType = connection.getContentType();
@@ -151,22 +179,68 @@ final class MediaTransfer {
                 default -> throw new IOException("Format de vidéo non reconnu.");
             };
             try (OutputStream output = destination.open(result)) {
-                long expected = connection.getContentLengthLong();
-                int[] lastPercent = {-1};
-                long written = copy(input, output, expected <= 0 ? null : bytes -> {
-                    int percent = (int) Math.min(100, 100.0 * bytes / expected);
-                    if (percent != lastPercent[0]) {
-                        lastPercent[0] = percent;
-                        progress.accept("Réception · " + percent + " %");
-                    }
-                });
-                if (written == 0 || (expected > 0 && written != expected)) {
-                    throw new IOException("Le fichier reçu est incomplet.");
-                }
+                copyDirect(source, connection, input, output, progress, connectedAtPause);
             }
             return result;
         } finally {
             connection.disconnect();
+        }
+    }
+
+    private void copyDirect(Source source, HttpURLConnection origin, InputStream first, OutputStream output,
+                            Consumer<String> progress, long pauseVersion) throws IOException {
+        long expected = origin.getContentLengthLong();
+        String validator = origin.getHeaderField("ETag");
+        if (validator == null || validator.startsWith("W/")) validator = origin.getHeaderField("Last-Modified");
+        InputStream input = first;
+        HttpURLConnection resumed = null;
+        long written = 0;
+        int lastPercent = -1;
+        byte[] buffer = new byte[65_536];
+        try {
+            for (;;) {
+                control.checkpoint();
+                int received;
+                try {
+                    received = input.read(buffer);
+                    if (received < 0 && expected > 0 && written != expected)
+                        throw new IOException("Le fichier reçu est incomplet.");
+                } catch (IOException readError) {
+                    control.checkpoint();
+                    long nextPause = control.pauses();
+                    if (nextPause == pauseVersion || written == 0 || expected <= 0 || written >= expected
+                            || validator == null) throw readError;
+                    pauseVersion = nextPause;
+                    input.close();
+                    if (resumed != null) resumed.disconnect();
+                    origin.disconnect();
+                    resumed = connect(source, source.uri(), 0, written, validator);
+                    String expectedRange = "bytes " + written + "-" + (expected - 1) + "/" + expected;
+                    if (!expectedRange.equals(resumed.getHeaderField("Content-Range")))
+                        throw new IOException("Le serveur ne permet pas de reprendre ce fichier.");
+                    input = new BufferedInputStream(resumed.getInputStream());
+                    continue;
+                }
+                if (received < 0) break;
+                control.checkpoint();
+                output.write(buffer, 0, received);
+                written += received;
+                if (expected > 0) {
+                    int percent = (int) Math.min(100, 100.0 * written / expected);
+                    if (percent != lastPercent) {
+                        lastPercent = percent;
+                        progress.accept("Réception · " + percent + " %");
+                    }
+                }
+            }
+            if (written == 0 || (expected > 0 && written != expected)) {
+                throw new IOException("Le fichier reçu est incomplet.");
+            }
+        } finally {
+            if (resumed != null) {
+                try { if (input != first) input.close(); }
+                finally { resumed.disconnect(); }
+            }
         }
     }
 
@@ -273,13 +347,14 @@ final class MediaTransfer {
         Result result = new Result("ts", "video/mp2t", quality);
         try (OutputStream output = destination.open(result)) {
             for (int i = 0; i < segments.size(); i++) {
+                control.checkpoint();
                 progress.accept("Segments " + (i + 1) + " / " + segments.size());
                 HttpURLConnection connection = connect(source, segments.get(i));
                 try (InputStream input = new BufferedInputStream(connection.getInputStream())) {
                     int sync = input.read();
                     if (sync != 0x47) throw new IOException("Segment MPEG-TS non valide.");
                     output.write(sync);
-                    long received = copy(input, output, null) + 1;
+                    long received = copySegment(input, output) + 1;
                     long expected = connection.getContentLengthLong();
                     if (expected > 0 && received != expected) {
                         throw new IOException("Un segment est incomplet.");

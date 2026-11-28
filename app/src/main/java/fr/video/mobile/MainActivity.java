@@ -41,6 +41,7 @@ import static fr.video.mobile.ClideoStyle.*;
 
 public final class MainActivity extends Activity {
     private static final String HOME = "https://anime-sama.to/";
+    private enum Tab { BROWSER, LIBRARY, TRANSFERS }
     private final Map<String, MediaTransfer.Source> sources = new LinkedHashMap<>();
     private final Runnable transferObserver = this::showTransferProgress;
     private volatile int page;
@@ -56,14 +57,15 @@ public final class MainActivity extends Activity {
     private Button download;
     private Button browserTab;
     private Button libraryTab;
+    private Button transfersTab;
     private LinearLayout browserPage;
     private LinearLayout libraryPage;
     private ProgressBar progress;
     private DownloadLibrary library;
-    private boolean libraryVisible;
+    private Tab selectedTab = Tab.BROWSER;
+    private TransferPanel transferPanel;
     private long shownLibraryRevision;
     private Button transfersButton;
-    private AlertDialog transfersDialog;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -247,6 +249,8 @@ public final class MainActivity extends Activity {
             PlaybackActivity.open(this, entry.uri(), entry.title(), entry.subtitles()));
         libraryPage.addView(library.view(), new LinearLayout.LayoutParams(-1, 0, 1));
         pages.addView(libraryPage, new FrameLayout.LayoutParams(-1, -1));
+        transferPanel = new TransferPanel(this, () -> selectTab(Tab.BROWSER));
+        pages.addView(transferPanel.view(), new FrameLayout.LayoutParams(-1, -1));
 
         View divider = new View(this);
         divider.setBackgroundColor(BORDER);
@@ -254,40 +258,59 @@ public final class MainActivity extends Activity {
         LinearLayout navigation = new LinearLayout(this);
         navigation.setPadding(dp(12), dp(8), dp(12), dp(8));
         root.addView(navigation);
-        browserTab = button(this, "Naviguer");
-        libraryTab = button(this, "Téléchargements");
-        browserTab.setOnClickListener(view -> showLibrary(false));
-        libraryTab.setOnClickListener(view -> showLibrary(true));
-        LinearLayout.LayoutParams browserTabParams = new LinearLayout.LayoutParams(0, dp(48), 1);
-        browserTabParams.setMarginEnd(dp(8));
-        navigation.addView(browserTab, browserTabParams);
-        navigation.addView(libraryTab, new LinearLayout.LayoutParams(0, dp(48), 1));
+        browserTab = makeTab(navigation, "Naviguer", Tab.BROWSER, true);
+        libraryTab = makeTab(navigation, "Téléchargements", Tab.LIBRARY, true);
+        transfersTab = makeTab(navigation, "Transferts", Tab.TRANSFERS, false);
 
-        showLibrary(DownloadService.OPEN_DOWNLOADS.equals(getIntent().getAction())
-            || state != null && state.getBoolean("library"));
-        if (!libraryVisible) browser.requestFocus();
+        Tab initial = state == null ? Tab.BROWSER
+            : Tab.valueOf(state.getString("tab", Tab.BROWSER.name()));
+        if (state == null && DownloadService.OPEN_DOWNLOADS.equals(getIntent().getAction())) {
+            initial = Tab.TRANSFERS;
+        }
+        selectTab(initial);
+        if (selectedTab == Tab.BROWSER) browser.requestFocus();
         if (state == null || browser.restoreState(state) == null) {
             String destination = intentAddress(getIntent());
             browser.loadUrl(destination == null ? HOME : destination);
         }
     }
 
-    private void showLibrary(boolean visible) {
-        libraryVisible = visible;
-        browserPage.setVisibility(visible ? View.GONE : View.VISIBLE);
-        libraryPage.setVisibility(visible ? View.VISIBLE : View.GONE);
-        browserTab.setSelected(!visible);
-        libraryTab.setSelected(visible);
-        paintButton(browserTab, visible ? BACKGROUND : PANEL, visible ? MUTED : ACCENT);
-        paintButton(libraryTab, visible ? PANEL : BACKGROUND, visible ? ACCENT : MUTED);
-        if (visible) {
-            season.cancel();
-            hideBrowserKeyboard();
-            browser.onPause();
-            library.refresh();
-        } else {
+    private Button makeTab(LinearLayout navigation, String title, Tab tab, boolean margin) {
+        Button item = button(this, title);
+        item.setPadding(dp(4), 0, dp(4), 0);
+        item.setMaxLines(1);
+        item.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1,
+            android.util.TypedValue.COMPLEX_UNIT_SP);
+        item.setOnClickListener(view -> selectTab(tab));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(48), 1);
+        if (margin) params.setMarginEnd(dp(6));
+        navigation.addView(item, params);
+        return item;
+    }
+
+    private void selectTab(Tab tab) {
+        selectedTab = tab;
+        browserPage.setVisibility(tab == Tab.BROWSER ? View.VISIBLE : View.GONE);
+        libraryPage.setVisibility(tab == Tab.LIBRARY ? View.VISIBLE : View.GONE);
+        transferPanel.view().setVisibility(tab == Tab.TRANSFERS ? View.VISIBLE : View.GONE);
+        paintTab(browserTab, Tab.BROWSER);
+        paintTab(libraryTab, Tab.LIBRARY);
+        paintTab(transfersTab, Tab.TRANSFERS);
+        if (tab == Tab.BROWSER) {
             browser.onResume();
+            return;
         }
+        season.cancel();
+        hideBrowserKeyboard();
+        browser.onPause();
+        if (tab == Tab.LIBRARY) library.refresh();
+        else transferPanel.update(DownloadService.rows());
+    }
+
+    private void paintTab(Button button, Tab tab) {
+        boolean selected = selectedTab == tab;
+        button.setSelected(selected);
+        paintButton(button, selected ? PANEL : BACKGROUND, selected ? ACCENT : MUTED);
     }
 
     private void hideBrowserKeyboard() {
@@ -737,27 +760,20 @@ public final class MainActivity extends Activity {
         libraryStatus.setText(active ? count + " · Voir la progression" : result);
         libraryStatus.setClickable(active);
         libraryStatus.setVisibility(active || !result.isEmpty() ? View.VISIBLE : View.GONE);
-        if (transfersDialog != null && transfersDialog.isShowing()) {
-            transfersDialog.setMessage(active ? String.join("\n\n", jobs) : result);
-        }
+        if (selectedTab == Tab.TRANSFERS) transferPanel.update(DownloadService.rows());
         long revision = DownloadService.libraryRevision();
-        if (libraryVisible && revision != shownLibraryRevision) library.refresh();
+        if (selectedTab == Tab.LIBRARY && revision != shownLibraryRevision) library.refresh();
         shownLibraryRevision = revision;
     }
 
     private void showTransfers() {
-        List<String> jobs = DownloadService.progress();
-        if (jobs.isEmpty()) return;
-        transfersDialog = new AlertDialog.Builder(this).setTitle("Téléchargements")
-            .setMessage(String.join("\n\n", jobs))
-            .setPositiveButton("Fermer", null).show();
-        transfersDialog.setOnDismissListener(dialog -> transfersDialog = null);
+        selectTab(Tab.TRANSFERS);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (DownloadService.OPEN_DOWNLOADS.equals(intent.getAction())) showLibrary(true);
+        if (DownloadService.OPEN_DOWNLOADS.equals(intent.getAction())) selectTab(Tab.TRANSFERS);
     }
 
     @Override
@@ -776,8 +792,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (libraryVisible) library.refresh();
-        else browser.onResume();
+        if (selectedTab == Tab.LIBRARY) library.refresh();
+        else if (selectedTab == Tab.BROWSER) browser.onResume();
     }
 
     @Override
@@ -789,7 +805,7 @@ public final class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (season.isRunning()) season.cancel();
-        else if (libraryVisible) showLibrary(false);
+        else if (selectedTab != Tab.BROWSER) selectTab(Tab.BROWSER);
         else if (browser.canGoBack()) browser.goBack();
         else super.onBackPressed();
     }
@@ -797,7 +813,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle state) {
         browser.saveState(state);
-        state.putBoolean("library", libraryVisible);
+        state.putString("tab", selectedTab.name());
         super.onSaveInstanceState(state);
     }
 

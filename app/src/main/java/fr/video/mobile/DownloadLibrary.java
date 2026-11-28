@@ -42,9 +42,11 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -69,16 +71,17 @@ final class DownloadLibrary {
     private static final String FOLDER_PREFIX = "folder:";
     private static final String VIDEO_PREFIX = "video:";
     private static final String[] SORT_OPTIONS = {"Plus récentes", "Titre (A à Z)", "Taille décroissante"};
+    private static final ExecutorService MEDIASTORE_WORK = Executors.newSingleThreadExecutor();
 
     private final Context context;
     private final Consumer<Entry> onPlay;
     private final SharedPreferences folders;
     private final Collator names = Collator.getInstance(Locale.FRENCH);
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService queries = Executors.newSingleThreadExecutor();
     private final ExecutorService previews = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(24), new ThreadPoolExecutor.DiscardOldestPolicy());
     private final LruCache<Uri, Bitmap> thumbnails = new LruCache<>(40);
+    private final Set<Uri> deleting = new HashSet<>();
     private final LinearLayout root;
     private final TextView count;
     private final TextView emptyTitle;
@@ -92,7 +95,7 @@ final class DownloadLibrary {
     private int sortOrder;
     private List<Entry> downloads;
     private int refreshGeneration;
-    private boolean closed;
+    private volatile boolean closed;
 
     DownloadLibrary(Context context, Consumer<Entry> onPlay) {
         this.context = context;
@@ -142,9 +145,9 @@ final class DownloadLibrary {
         list.setClipToPadding(false);
         list.setAdapter(adapter);
         list.setItemsCanFocus(true);
-        list.setOnItemClickListener((parent, view, position, id) -> onPlay.accept(adapter.getItem(position)));
+        list.setOnItemClickListener((parent, view, position, id) -> playVideo(adapter.getItem(position)));
         list.setOnItemLongClickListener((parent, view, position, id) -> {
-            moveVideo(adapter.getItem(position));
+            videoActions(adapter.getItem(position));
             return true;
         });
         body.addView(list, new FrameLayout.LayoutParams(-1, -1));
@@ -180,7 +183,8 @@ final class DownloadLibrary {
     void refresh() {
         if (closed) return;
         int generation = ++refreshGeneration;
-        queries.execute(() -> {
+        MEDIASTORE_WORK.execute(() -> {
+            if (closed) return;
             try {
                 List<Entry> entries = queryDownloads();
                 main.post(() -> showDownloads(generation, entries));
@@ -192,7 +196,6 @@ final class DownloadLibrary {
 
     void close() {
         closed = true;
-        queries.shutdownNow();
         previews.shutdownNow();
         main.removeCallbacksAndMessages(null);
         thumbnails.evictAll();
@@ -461,6 +464,77 @@ final class DownloadLibrary {
             .setNegativeButton("Annuler", null).show();
     }
 
+    private void playVideo(Entry entry) {
+        if (!deleting.contains(entry.uri())) onPlay.accept(entry);
+    }
+
+    private void videoActions(Entry entry) {
+        if (deleting.contains(entry.uri())) return;
+        new AlertDialog.Builder(context).setTitle(entry.title())
+            .setItems(new String[]{"Déplacer vers un dossier", "Supprimer la vidéo"}, (dialog, action) -> {
+                if (action == 0) moveVideo(entry);
+                else confirmDeleteVideo(entry);
+            }).setNegativeButton("Annuler", null).show();
+    }
+
+    private void confirmDeleteVideo(Entry entry) {
+        String files = entry.subtitles().isEmpty() ? "Le fichier vidéo sera supprimé définitivement."
+            : "La vidéo et ses fichiers de sous-titres seront supprimés définitivement. Les sous-titres partagés avec une autre vidéo seront conservés.";
+        new AlertDialog.Builder(context).setTitle("Supprimer « " + entry.title() + " » ?")
+            .setMessage(files)
+            .setPositiveButton("Supprimer", (dialog, which) -> deleteVideo(entry))
+            .setNegativeButton("Annuler", null).show();
+    }
+
+    private void deleteVideo(Entry entry) {
+        if (closed || !deleting.add(entry.uri())) return;
+        MEDIASTORE_WORK.execute(() -> {
+            String message = removeVideoFiles(entry);
+            main.post(() -> {
+                if (closed) return;
+                deleting.remove(entry.uri());
+                thumbnails.remove(entry.uri());
+                refresh();
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show();
+            });
+        });
+    }
+
+    private String removeVideoFiles(Entry entry) {
+        var resolver = context.getContentResolver();
+        Set<Uri> sharedSubtitles = new HashSet<>();
+        boolean subtitlesFailed = false;
+        if (!entry.subtitles().isEmpty()) {
+            try {
+                for (Entry other : queryDownloads()) {
+                    if (!other.uri().equals(entry.uri())) sharedSubtitles.addAll(other.subtitles());
+                }
+            } catch (RuntimeException error) {
+                subtitlesFailed = true;
+            }
+        }
+        try {
+            if (resolver.delete(entry.uri(), null, null) == 0) {
+                return "La vidéo est introuvable ou sa suppression a échoué.";
+            }
+        } catch (RuntimeException error) {
+            return "Impossible de supprimer la vidéo.";
+        }
+        folders.edit().remove(videoKey(entry)).apply();
+        if (!subtitlesFailed) {
+            for (Uri subtitle : entry.subtitles()) {
+                if (sharedSubtitles.contains(subtitle)) continue;
+                try {
+                    resolver.delete(subtitle, null, null);
+                } catch (RuntimeException error) {
+                    subtitlesFailed = true;
+                }
+            }
+        }
+        return subtitlesFailed ? "Vidéo supprimée. Certains fichiers de sous-titres ont été conservés."
+            : "Vidéo supprimée.";
+    }
+
     private void assign(Entry entry, Folder destination) {
         SharedPreferences.Editor change = folders.edit();
         if (isCustom(destination)) change.putString(videoKey(entry), destination.id());
@@ -553,7 +627,7 @@ final class DownloadLibrary {
         private final ImageView preview;
         private final TextView title;
         private final TextView meta;
-        private final Button move;
+        private final Button menu;
 
         Row() {
             super(context);
@@ -592,20 +666,20 @@ final class DownloadLibrary {
             meta = label("", MUTED, 12, false);
             meta.setPadding(0, dp(4), 0, 0);
             copy.addView(meta);
-            move = action("⋮");
-            card.addView(move, new LayoutParams(dp(48), dp(48)));
+            menu = action("⋮");
+            card.addView(menu, new LayoutParams(dp(48), dp(48)));
         }
 
         void bind(Entry entry) {
             title.setText(entry.title());
             meta.setText(details(entry));
-            card.setOnClickListener(view -> onPlay.accept(entry));
+            card.setOnClickListener(view -> playVideo(entry));
             card.setOnLongClickListener(view -> {
-                moveVideo(entry);
+                videoActions(entry);
                 return true;
             });
-            move.setContentDescription("Déplacer « " + entry.title() + " »");
-            move.setOnClickListener(view -> moveVideo(entry));
+            menu.setContentDescription("Options pour « " + entry.title() + " »");
+            menu.setOnClickListener(view -> videoActions(entry));
             Uri uri = entry.uri();
             preview.setTag(uri);
             Bitmap cached = thumbnails.get(uri);

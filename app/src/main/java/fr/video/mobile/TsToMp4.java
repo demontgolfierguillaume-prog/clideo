@@ -13,7 +13,8 @@ import java.util.Arrays;
 final class TsToMp4 {
     private TsToMp4() {}
 
-    static void copy(File source, FileDescriptor destination) throws IOException {
+    static void copy(File source, FileDescriptor destination, MediaTransfer.Control control) throws IOException {
+        control.checkpoint();
         MediaExtractor extractor = new MediaExtractor();
         try {
             extractor.setDataSource(source.getAbsolutePath());
@@ -42,9 +43,7 @@ final class TsToMp4 {
                 ByteBuffer data = ByteBuffer.allocateDirect(1024 * 1024);
                 for (int track = extractor.getSampleTrackIndex(); track >= 0;
                         track = extractor.getSampleTrackIndex()) {
-                    if (Thread.currentThread().isInterrupted()) {
-                        throw new IOException("Téléchargement annulé.");
-                    }
+                    control.checkpoint();
                     long sampleSize = extractor.getSampleSize();
                     if (sampleSize > 32 * 1024 * 1024) {
                         throw new IOException("Échantillon vidéo trop volumineux.");
