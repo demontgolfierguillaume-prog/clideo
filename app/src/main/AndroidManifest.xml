@@ -1,7 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:label="Vidéo Android" android:usesCleartextTraffic="false"
-        android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <application android:label="Clideo" android:icon="@mipmap/ic_clideo" android:usesCleartextTraffic="false"
+        android:allowBackup="false" android:theme="@style/Theme.Clideo">
+        <service android:name="fr.video.mobile.DownloadService" android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <activity android:name="fr.video.mobile.PlaybackActivity" android:exported="false" />
         <activity android:name="fr.video.mobile.MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>

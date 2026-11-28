@@ -13,11 +13,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 
 final class MediaTransfer {
     record Source(URI uri, String referrer, String userAgent, String kind) {}
     record Manifest(URI uri, List<String> lines) {}
     record Variant(URI uri, int height, long bandwidth) {}
+    record PlaylistInfo(List<Variant> variants, boolean unsupported) {}
     record Result(String extension, String mime, String quality) {}
 
     interface Destination {
@@ -66,7 +68,7 @@ final class MediaTransfer {
         return output.toByteArray();
     }
 
-    private static long copy(InputStream input, OutputStream output) throws IOException {
+    private static long copy(InputStream input, OutputStream output, LongConsumer progress) throws IOException {
         byte[] buffer = new byte[65_536];
         long total = 0;
         int count;
@@ -74,17 +76,31 @@ final class MediaTransfer {
             if (Thread.currentThread().isInterrupted()) throw new IOException("Téléchargement annulé.");
             output.write(buffer, 0, count);
             total += count;
+            if (progress != null) progress.accept(total);
         }
         return total;
     }
 
     private HttpURLConnection connect(Source source, URI uri) throws IOException {
+        return connect(source, uri, 0);
+    }
+
+    private static int probeTimeout(long deadline) throws IOException {
+        long milliseconds = (deadline - System.nanoTime()) / 1_000_000;
+        if (milliseconds <= 0 || Thread.currentThread().isInterrupted()) {
+            throw new IOException("Temps de vérification écoulé.");
+        }
+        return (int) Math.min(1_200, milliseconds);
+    }
+
+    private HttpURLConnection connect(Source source, URI uri, long deadline) throws IOException {
         for (int redirects = 0; redirects < 8; redirects++) {
+            if (Thread.currentThread().isInterrupted()) throw new IOException("Téléchargement interrompu.");
             if (!https(uri)) throw new IOException("Adresse HTTPS non valide.");
             HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
             connection.setInstanceFollowRedirects(false);
-            connection.setConnectTimeout(20_000);
-            connection.setReadTimeout(30_000);
+            connection.setConnectTimeout(deadline == 0 ? 20_000 : probeTimeout(deadline));
+            connection.setReadTimeout(deadline == 0 ? 30_000 : probeTimeout(deadline));
             connection.setRequestProperty("User-Agent", source.userAgent());
             if (!source.referrer().isEmpty()) {
                 connection.setRequestProperty("Referer", source.referrer());
@@ -135,8 +151,15 @@ final class MediaTransfer {
                 default -> throw new IOException("Format de vidéo non reconnu.");
             };
             try (OutputStream output = destination.open(result)) {
-                long written = copy(input, output);
                 long expected = connection.getContentLengthLong();
+                int[] lastPercent = {-1};
+                long written = copy(input, output, expected <= 0 ? null : bytes -> {
+                    int percent = (int) Math.min(100, 100.0 * bytes / expected);
+                    if (percent != lastPercent[0]) {
+                        lastPercent[0] = percent;
+                        progress.accept("Réception · " + percent + " %");
+                    }
+                });
                 if (written == 0 || (expected > 0 && written != expected)) {
                     throw new IOException("Le fichier reçu est incomplet.");
                 }
@@ -150,6 +173,10 @@ final class MediaTransfer {
     private Manifest readManifest(HttpURLConnection connection, InputStream input) throws IOException {
         byte[] bytes = readUpTo(input, 2_000_001);
         if (bytes.length > 2_000_000) throw new IOException("Liste HLS trop grande.");
+        return decodeManifest(connection, bytes);
+    }
+
+    private Manifest decodeManifest(HttpURLConnection connection, byte[] bytes) throws IOException {
         String content = new String(bytes, StandardCharsets.UTF_8).replaceFirst("^\uFEFF", "");
         List<String> lines = java.util.Arrays.stream(content.split("\\r?\\n")).map(String::trim).filter(s -> !s.isEmpty()).collect(java.util.stream.Collectors.toList());
         if (lines.isEmpty() || !lines.get(0).equals("#EXTM3U")) {
@@ -167,16 +194,44 @@ final class MediaTransfer {
         }
     }
 
-    private Result saveHls(Source source, Manifest manifest, Destination destination,
-            Consumer<String> progress) throws IOException {
-        List<Variant> variants = new ArrayList<>();
-        List<String> lines = manifest.lines();
-        boolean externalTracks = lines.stream().anyMatch(line -> line.startsWith("#EXT-X-MEDIA:")
+    PlaylistInfo inspectPlaylist(Source source, long deadline) throws IOException {
+        HttpURLConnection connection = connect(source, source.uri(), deadline);
+        try (InputStream input = connection.getInputStream();
+                var output = new java.io.ByteArrayOutputStream()) {
+            byte[] buffer = new byte[4096];
+            while (output.size() < 256_000) {
+                probeTimeout(deadline);
+                int count = input.read(buffer);
+                if (count < 0) {
+                    Manifest manifest = decodeManifest(connection, output.toByteArray());
+                    List<Variant> variants = variants(manifest);
+                    boolean unsupported = hasExternalTracks(manifest.lines()) || (variants.isEmpty()
+                        && (!manifest.lines().contains("#EXT-X-ENDLIST")
+                            || manifest.lines().stream().anyMatch(MediaTransfer::unsupportedSegment)));
+                    return new PlaylistInfo(variants, unsupported);
+                }
+                output.write(buffer, 0, count);
+            }
+            throw new IOException("Liste HLS trop grande pour vérifier la qualité.");
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static boolean hasExternalTracks(List<String> lines) {
+        return lines.stream().anyMatch(line -> line.startsWith("#EXT-X-MEDIA:")
             && line.contains("URI=")
             && (line.contains("TYPE=AUDIO") || line.contains("TYPE=SUBTITLES")));
-        if (externalTracks) {
-            throw new IOException("Ce flux HLS sépare l’audio ou les sous-titres. Choisis un autre lecteur.");
-        }
+    }
+
+    private static boolean unsupportedSegment(String line) {
+        return line.startsWith("#EXT-X-KEY:") && !line.matches("#EXT-X-KEY:METHOD=NONE(?:,.*)?")
+            || line.startsWith("#EXT-X-MAP:") || line.startsWith("#EXT-X-BYTERANGE:");
+    }
+
+    private static List<Variant> variants(Manifest manifest) {
+        List<Variant> variants = new ArrayList<>();
+        List<String> lines = manifest.lines();
         for (int i = 0; i + 1 < lines.size(); i++) {
             String line = lines.get(i);
             if (line.startsWith("#EXT-X-STREAM-INF:") && !lines.get(i + 1).startsWith("#")) {
@@ -187,6 +242,15 @@ final class MediaTransfer {
                     bandwidth.find() ? Long.parseLong(bandwidth.group(1)) : 0));
             }
         }
+        return variants;
+    }
+
+    private Result saveHls(Source source, Manifest manifest, Destination destination,
+            Consumer<String> progress) throws IOException {
+        if (hasExternalTracks(manifest.lines())) {
+            throw new IOException("Ce flux HLS sépare l’audio ou les sous-titres. Choisis un autre lecteur.");
+        }
+        List<Variant> variants = variants(manifest);
         String quality = "";
         if (!variants.isEmpty()) {
             Variant best = variants.stream().max(Comparator.comparingInt(Variant::height)
@@ -197,8 +261,7 @@ final class MediaTransfer {
 
         List<URI> segments = new ArrayList<>();
         for (String line : manifest.lines()) {
-            if (line.startsWith("#EXT-X-KEY:") && !line.matches("#EXT-X-KEY:METHOD=NONE(?:,.*)?")
-                    || line.startsWith("#EXT-X-MAP:") || line.startsWith("#EXT-X-BYTERANGE:")) {
+            if (unsupportedSegment(line)) {
                 throw new IOException("Ce format HLS ne peut pas être enregistré.");
             }
             if (!line.startsWith("#")) segments.add(manifest.uri().resolve(line));
@@ -216,7 +279,7 @@ final class MediaTransfer {
                     int sync = input.read();
                     if (sync != 0x47) throw new IOException("Segment MPEG-TS non valide.");
                     output.write(sync);
-                    long received = copy(input, output) + 1;
+                    long received = copy(input, output, null) + 1;
                     long expected = connection.getContentLengthLong();
                     if (expected > 0 && received != expected) {
                         throw new IOException("Un segment est incomplet.");

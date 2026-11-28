@@ -2,13 +2,11 @@ package fr.video.mobile;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ContentValues;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
-import android.provider.MediaStore;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -22,42 +20,57 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.OutputStream;
 import java.net.URI;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.Executors;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import org.json.JSONArray;
+
+import static fr.video.mobile.ClideoStyle.*;
 
 public final class MainActivity extends Activity {
     private static final String HOME = "https://anime-sama.to/";
     private final Map<String, MediaTransfer.Source> sources = new LinkedHashMap<>();
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final MediaTransfer transfer = new MediaTransfer(uri ->
-        CookieManager.getInstance().getCookie(uri.toString()));
+    private final Runnable transferObserver = this::showTransferProgress;
     private volatile int page;
+    private final Map<String, Long> sourceTimes = new HashMap<>();
+    private final java.util.concurrent.ExecutorService qualityWorker = Executors.newSingleThreadExecutor();
+    private SeasonBatch season;
+    private Button seasonButton;
+    private boolean choosingSeason;
     private WebView browser;
     private EditText address;
     private TextView status;
+    private TextView libraryStatus;
     private Button download;
-    private boolean busy;
+    private Button browserTab;
+    private Button libraryTab;
+    private LinearLayout browserPage;
+    private LinearLayout libraryPage;
+    private ProgressBar progress;
+    private DownloadLibrary library;
+    private boolean libraryVisible;
+    private long shownLibraryRevision;
+    private Button transfersButton;
+    private AlertDialog transfersDialog;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BACKGROUND);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -70,26 +83,65 @@ public final class MainActivity extends Activity {
         });
         setContentView(root);
 
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(12), dp(6), dp(16), dp(8));
+        root.addView(header);
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(getApplicationInfo().icon);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        header.addView(mark, new LinearLayout.LayoutParams(dp(42), dp(42)));
+
+        TextView title = label(this, "Clideo", 25, TEXT, true);
+        title.setAccessibilityHeading(true);
+        title.setPadding(dp(6), 0, 0, 0);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+
+        FrameLayout pages = new FrameLayout(this);
+        root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
+        browserPage = new LinearLayout(this);
+        browserPage.setOrientation(LinearLayout.VERTICAL);
+        pages.addView(browserPage, new FrameLayout.LayoutParams(-1, -1));
+
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER_VERTICAL);
-        controls.setPadding(dp(12), 0, dp(12), 0);
-        root.addView(controls);
+        controls.setPadding(dp(12), 0, dp(12), dp(10));
+        browserPage.addView(controls);
+        Button back = button(this, "‹");
+        back.setContentDescription("Page précédente");
+        back.setTextSize(25);
+        paintButton(back, PANEL, TEXT);
+        back.setOnClickListener(view -> {
+            if (browser.canGoBack()) browser.goBack();
+        });
+        controls.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
         address = new EditText(this);
         address.setSingleLine();
         address.setTextSize(14);
         address.setHint("Adresse HTTPS");
+        address.setContentDescription("Adresse du site");
+        address.setTextColor(TEXT);
+        address.setHintTextColor(MUTED);
+        var addressBackground = surface(this, PANEL, 13);
+        addressBackground.setStroke(dp(1), BORDER);
+        address.setBackground(addressBackground);
+        address.setPadding(dp(12), 0, dp(12), 0);
         address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        address.setSelectAllOnFocus(true);
         address.setImeOptions(EditorInfo.IME_ACTION_GO);
         address.setOnEditorActionListener((view, action, event) -> {
             if (action != EditorInfo.IME_ACTION_GO) return false;
             navigate();
             return true;
         });
-        controls.addView(address, new LinearLayout.LayoutParams(0, dp(54), 1));
-        Button open = new Button(this);
-        open.setText("Ouvrir");
+        LinearLayout.LayoutParams addressParams = new LinearLayout.LayoutParams(0, dp(48), 1);
+        addressParams.setMargins(dp(7), 0, dp(7), 0);
+        controls.addView(address, addressParams);
+        Button open = button(this, "Ouvrir");
+        paintButton(open, PANEL, TEXT);
         open.setOnClickListener(view -> navigate());
-        controls.addView(open);
+        controls.addView(open, new LinearLayout.LayoutParams(dp(70), dp(48)));
 
         browser = new WebView(this);
         browser.getSettings().setJavaScriptEnabled(true);
@@ -113,8 +165,18 @@ public final class MainActivity extends Activity {
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 page++;
                 sources.clear();
+                sourceTimes.clear();
+                if (season != null) season.cancel();
+                if (seasonButton != null) seasonButton.setVisibility(View.GONE);
                 address.setText(url);
-                if (!busy) status.setText("Lance un épisode, puis touche Vidéos.");
+                status.setText("Lance une vidéo pour la détecter.");
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (view == browser && seasonButton != null)
+                    seasonButton.setVisibility(SeasonBatch.supports(url)
+                        && Uri.parse(url).getPathSegments().size() >= 4 ? View.VISIBLE : View.GONE);
             }
 
             @Override
@@ -131,8 +193,9 @@ public final class MainActivity extends Activity {
                             ? origin + "/" : referer;
                         String detectedKind = kind;
                         int currentPage = page;
+                        long captured = System.currentTimeMillis();
                         runOnUiThread(() -> {
-                            if (currentPage == page) remember(url, detectedKind, mediaReferrer, null);
+                            if (currentPage == page) remember(url, detectedKind, mediaReferrer, null, captured);
                         });
                     }
                 }
@@ -140,25 +203,100 @@ public final class MainActivity extends Activity {
             }
         });
         browser.setDownloadListener((url, userAgent, disposition, mime, size) ->
-            remember(url, MediaTransfer.kind(url, mime), "", userAgent));
-        root.addView(browser, new LinearLayout.LayoutParams(-1, 0, 1));
+            remember(url, MediaTransfer.kind(url, mime), "", userAgent, System.currentTimeMillis()));
+        browserPage.addView(browser, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        status = new TextView(this);
-        status.setPadding(dp(16), dp(8), dp(16), 0);
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.VERTICAL);
+        actions.setPadding(dp(12), dp(9), dp(12), dp(9));
+        browserPage.addView(actions, new LinearLayout.LayoutParams(-1, -2));
+        status = label(this, "Lance une vidéo pour la détecter.", 13, MUTED, false);
+        status.setPadding(dp(4), 0, dp(4), dp(7));
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        root.addView(status);
-        download = new Button(this);
-        download.setText("Vidéos détectées");
+        actions.addView(status);
+        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progress.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        progress.setIndeterminate(true);
+        progress.setVisibility(View.GONE);
+        actions.addView(progress, new LinearLayout.LayoutParams(-1, dp(5)));
+        transfersButton = button(this, "Transferts en cours");
+        paintButton(transfersButton, PANEL, ACCENT);
+        transfersButton.setVisibility(View.GONE);
+        transfersButton.setOnClickListener(view -> showTransfers());
+        actions.addView(transfersButton, new LinearLayout.LayoutParams(-1, dp(40)));
+        download = button(this, "Télécharger la vidéo");
+        paintButton(download, ACCENT, ACCENT_TEXT);
         download.setOnClickListener(view -> collectFromDocument());
-        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(-1, -2);
-        buttonParams.setMargins(dp(12), 0, dp(12), dp(8));
-        root.addView(download, buttonParams);
+        actions.addView(download, new LinearLayout.LayoutParams(-1, dp(49)));
+        season = new SeasonBatch(browser, () -> page);
+        seasonButton = button(this, "Télécharger des épisodes");
+        paintButton(seasonButton, PANEL, ACCENT);
+        seasonButton.setVisibility(View.GONE);
+        seasonButton.setOnClickListener(view -> chooseSeason());
+        actions.addView(seasonButton, new LinearLayout.LayoutParams(-1, dp(42)));
 
-        browser.requestFocus();
+        libraryPage = new LinearLayout(this);
+        libraryPage.setOrientation(LinearLayout.VERTICAL);
+        libraryStatus = label(this, "", 13, ACCENT, false);
+        libraryStatus.setPadding(dp(16), dp(7), dp(16), dp(7));
+        libraryStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        libraryStatus.setVisibility(View.GONE);
+        libraryStatus.setOnClickListener(view -> showTransfers());
+        libraryPage.addView(libraryStatus);
+        library = new DownloadLibrary(this, entry ->
+            PlaybackActivity.open(this, entry.uri(), entry.title(), entry.subtitles()));
+        libraryPage.addView(library.view(), new LinearLayout.LayoutParams(-1, 0, 1));
+        pages.addView(libraryPage, new FrameLayout.LayoutParams(-1, -1));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(BORDER);
+        root.addView(divider, new LinearLayout.LayoutParams(-1, dp(1)));
+        LinearLayout navigation = new LinearLayout(this);
+        navigation.setPadding(dp(12), dp(8), dp(12), dp(8));
+        root.addView(navigation);
+        browserTab = button(this, "Naviguer");
+        libraryTab = button(this, "Téléchargements");
+        browserTab.setOnClickListener(view -> showLibrary(false));
+        libraryTab.setOnClickListener(view -> showLibrary(true));
+        LinearLayout.LayoutParams browserTabParams = new LinearLayout.LayoutParams(0, dp(48), 1);
+        browserTabParams.setMarginEnd(dp(8));
+        navigation.addView(browserTab, browserTabParams);
+        navigation.addView(libraryTab, new LinearLayout.LayoutParams(0, dp(48), 1));
+
+        showLibrary(DownloadService.OPEN_DOWNLOADS.equals(getIntent().getAction())
+            || state != null && state.getBoolean("library"));
+        if (!libraryVisible) browser.requestFocus();
         if (state == null || browser.restoreState(state) == null) {
             String destination = intentAddress(getIntent());
             browser.loadUrl(destination == null ? HOME : destination);
         }
+    }
+
+    private void showLibrary(boolean visible) {
+        libraryVisible = visible;
+        browserPage.setVisibility(visible ? View.GONE : View.VISIBLE);
+        libraryPage.setVisibility(visible ? View.VISIBLE : View.GONE);
+        browserTab.setSelected(!visible);
+        libraryTab.setSelected(visible);
+        paintButton(browserTab, visible ? BACKGROUND : PANEL, visible ? MUTED : ACCENT);
+        paintButton(libraryTab, visible ? PANEL : BACKGROUND, visible ? ACCENT : MUTED);
+        if (visible) {
+            season.cancel();
+            hideBrowserKeyboard();
+            browser.onPause();
+            library.refresh();
+        } else {
+            browser.onResume();
+        }
+    }
+
+    private void hideBrowserKeyboard() {
+        var token = address.getWindowToken();
+        if (token != null) {
+            ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                .hideSoftInputFromWindow(token, 0);
+        }
+        address.clearFocus();
     }
 
     private static String intentAddress(Intent intent) {
@@ -177,11 +315,6 @@ public final class MainActivity extends Activity {
             .map(Map.Entry::getValue).findFirst().orElse("");
     }
 
-    private static boolean isMasterPlaylist(MediaTransfer.Source source) {
-        String path = source.uri().getPath().toLowerCase(Locale.ROOT);
-        return source.kind().equals("m3u8") && path.endsWith("/master.m3u8");
-    }
-
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
@@ -191,17 +324,15 @@ public final class MainActivity extends Activity {
         if (!destination.contains("://")) destination = "https://" + destination;
         try {
             if (!MediaTransfer.https(URI.create(destination))) throw new IllegalArgumentException();
-            ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
-                .hideSoftInputFromWindow(address.getWindowToken(), 0);
-            address.clearFocus();
+            hideBrowserKeyboard();
             browser.loadUrl(destination);
         } catch (IllegalArgumentException e) {
             status.setText("Entre une adresse HTTPS valide.");
         }
     }
 
-    private void remember(String address, String kind, String referrer, String userAgent) {
-        if (isDestroyed() || kind.isEmpty() || sources.containsKey(address) || sources.size() >= 100) return;
+    private void remember(String address, String kind, String referrer, String userAgent, long captured) {
+        if (isDestroyed() || kind.isEmpty()) return;
         URI uri;
         try {
             uri = URI.create(address);
@@ -217,9 +348,16 @@ public final class MainActivity extends Activity {
                     ? top.toString().split("#", 2)[0] : "https://" + top.getRawAuthority() + "/");
             }
         }
+        if (sourceTimes.getOrDefault(address, 0L) > captured) return;
+        if (!sources.containsKey(address) && sources.size() >= 150) {
+            String oldest = sources.keySet().iterator().next();
+            sources.remove(oldest);
+            sourceTimes.remove(oldest);
+        }
+        sourceTimes.put(address, captured);
         sources.put(address, new MediaTransfer.Source(uri, referrer,
             userAgent == null ? browser.getSettings().getUserAgentString() : userAgent, kind));
-        if (!busy && !isSubtitle(kind)) status.setText("Vidéo détectée. Choisis-la pour l’enregistrer.");
+        if (!isSubtitle(kind) && (season == null || !season.isRunning())) status.setText("Vidéo détectée. Choisis-la pour l’enregistrer.");
     }
 
     private static boolean isSubtitle(String kind) {
@@ -227,69 +365,303 @@ public final class MainActivity extends Activity {
     }
 
     private void collectFromDocument() {
+        if (season.isRunning()) return;
+        int currentPage = page;
+        download.setEnabled(false);
         String script = """
             (() => {
               const found = [];
+              const frame = document.getElementById('playerDF');
               function scan(win) {
                 try {
                   const doc = win.document;
                   for (const video of doc.querySelectorAll('video')) {
                     const url = video.currentSrc || video.src;
                     if (url && url.startsWith('https:'))
-                      found.push([url, video.videoWidth, video.videoHeight, doc.URL]);
+                      found.push([url, video.videoHeight, doc.URL]);
                     for (const track of video.querySelectorAll('track[src]'))
                       if (track.src.startsWith('https:'))
-                        found.push([track.src, 0, 0, doc.URL, new URL(track.src).pathname.toLowerCase().endsWith('.srt') ? '' : 'text/vtt']);
+                        found.push([track.src, 0, doc.URL, new URL(track.src).pathname.toLowerCase().endsWith('.srt') ? '' : 'text/vtt']);
                   }
-                  for (let i = 0; i < win.frames.length && found.length < 100; i++)
-                    scan(win.frames[i]);
+                  for (let i = 0; i < win.frames.length && found.length < 100; i++) scan(win.frames[i]);
                 } catch (_) {}
               }
               scan(window);
-              return found;
+              const label = document.getElementById('ctEpisodeActuel');
+              const option = document.querySelector('#selectEpisodes option:checked');
+              const timing = frame && performance.getEntriesByName(frame.src).pop();
+              return [found, label?.textContent.trim() || option?.text.trim() || '',
+                frame?.src || '', timing ? Math.floor(performance.timeOrigin + timing.startTime) : 0];
             })()
             """;
         browser.evaluateJavascript(script, value -> {
+            if (currentPage != page || isDestroyed()) {
+                if (!isDestroyed()) download.setEnabled(!season.isRunning());
+                return;
+            }
             Map<String, String> resolutions = new LinkedHashMap<>();
+            String episode = "";
+            String player = "";
+            long loadStart = 0;
             try {
-                JSONArray found = new JSONArray(value);
+                JSONArray response = new JSONArray(value);
+                episode = SeasonBatch.supports(browser.getUrl()) ? response.optString(1) : "";
+                player = SeasonBatch.supports(browser.getUrl()) ? response.optString(2) : "";
+                loadStart = response.optLong(3);
+                JSONArray found = response.getJSONArray(0);
                 for (int i = 0; i < found.length(); i++) {
                     JSONArray item = found.getJSONArray(i);
                     String url = item.getString(0);
-                    String kind = MediaTransfer.kind(url, item.optString(4));
-                    int height = item.optInt(2);
+                    String kind = MediaTransfer.kind(url, item.optString(3));
+                    int height = item.optInt(1);
                     if (height > 0) resolutions.put(url, height + "p");
-                    remember(url, kind.isEmpty() ? "video" : kind, item.optString(3), null);
+                    remember(url, kind.isEmpty() ? "video" : kind, item.optString(2), null,
+                        System.currentTimeMillis());
                 }
             } catch (org.json.JSONException ignored) {
-                // Cross-origin embedded players can still be found from network requests.
+                // Embedded players from another origin are detected through their requests.
             }
-            chooseMedia(resolutions);
+            List<MediaTransfer.Source> candidates = new ArrayList<>();
+            for (MediaTransfer.Source source : sources.values()) {
+                long observed = sourceTimes.getOrDefault(source.uri().toString(), 0L);
+                if (player.isEmpty() || resolutions.containsKey(source.uri().toString())
+                        || observed >= loadStart && matchesPlayer(source, player)) candidates.add(source);
+            }
+            chooseMedia(mediaTitle(browser.getTitle(), episode), candidates, resolutions, currentPage, player);
         });
     }
 
-    private void chooseMedia(Map<String, String> resolutions) {
+    private void chooseMedia(String title, List<MediaTransfer.Source> candidates,
+                             Map<String, String> resolutions, int currentPage, String player) {
         List<MediaTransfer.Source> videos = new ArrayList<>();
         List<MediaTransfer.Source> subtitles = new ArrayList<>();
-        for (MediaTransfer.Source source : sources.values()) {
+        for (MediaTransfer.Source source : candidates)
             (isSubtitle(source.kind()) ? subtitles : videos).add(source);
-        }
-        Collections.reverse(videos);
-        videos.sort(java.util.Comparator.comparingInt(source -> isMasterPlaylist(source) ? 0 : 1));
-        if (videos.isEmpty()) {
-            status.setText("Aucune vidéo détectée. Lance la lecture ou essaie un autre lecteur.");
+        if (videos.isEmpty() && player.isEmpty()) {
+            download.setEnabled(true);
+            status.setText("Lance la lecture ou essaie un autre lecteur.");
             return;
         }
+        status.setText("Recherche des qualités disponibles…");
+        String pageUrl = browser.getUrl();
+        String userAgent = browser.getSettings().getUserAgentString();
+        qualityWorker.execute(() -> {
+            if (videos.isEmpty()) {
+                for (MediaTransfer.Source source : discoverPlayer(player, pageUrl, userAgent)) {
+                    (isSubtitle(source.kind()) ? subtitles : videos).add(source);
+                }
+            }
+            var choices = rank(videos, resolutions);
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                download.setEnabled(!season.isRunning());
+                if (currentPage != page || season.isRunning() || isFinishing() || !hasWindowFocus()) return;
+                if (choices.isEmpty()) {
+                    status.setText("Aucune vidéo compatible détectée. Lance la lecture ou essaie un autre lecteur.");
+                    return;
+                }
+                status.setText("Choisis la qualité à télécharger.");
+                String[] labels = new String[choices.size()];
+                for (int i = 0; i < choices.size(); i++) {
+                    var choice = choices.get(i);
+                    labels[i] = title + "\n" + choice.quality()
+                        + (i == 0 && choices.size() > 1 && (choice.height() > 0 || choice.master())
+                            ? " · Conseillé" : "")
+                        + (choices.size() > 1 ? " · Source " + (i + 1) : "");
+                }
+                new AlertDialog.Builder(this).setTitle("Télécharger")
+                    .setItems(labels, (dialog, item) -> {
+                        var choice = choices.get(item);
+                        chooseSubtitles(title, choice.quality(), choice.source(),
+                            subtitlesFor(choice.source(), subtitles));
+                    }).setNegativeButton("Annuler", null).show();
+            });
+        });
+    }
 
-        String[] labels = new String[videos.size()];
-        for (int i = 0; i < videos.size(); i++) {
-            var source = videos.get(i);
-            String quality = resolutions.get(source.uri().toString());
-            labels[i] = describe(source) + (isMasterPlaylist(source) ? " · qualité maximale" : quality == null ? "" : " · " + quality);
+    private static List<MediaTransfer.Source> subtitlesFor(MediaTransfer.Source video,
+                                                          List<MediaTransfer.Source> subtitles) {
+        List<MediaTransfer.Source> matching = new ArrayList<>();
+        for (MediaTransfer.Source subtitle : subtitles) {
+            if (!video.referrer().isEmpty() && video.referrer().equals(subtitle.referrer())
+                    || video.uri().getHost().equalsIgnoreCase(subtitle.uri().getHost())) matching.add(subtitle);
         }
-        new AlertDialog.Builder(this).setTitle("Choisir la vidéo")
-            .setItems(labels, (dialog, item) -> chooseSubtitles(videos.get(item), subtitles))
-            .setNegativeButton("Annuler", null).show();
+        return matching;
+    }
+
+    private static boolean matchesPlayer(MediaTransfer.Source source, String player) {
+        try {
+            URI frame = URI.create(player);
+            URI referrer = URI.create(source.referrer());
+            if (!MediaTransfer.https(frame) || !MediaTransfer.https(referrer)
+                    || !frame.getRawAuthority().equalsIgnoreCase(referrer.getRawAuthority())) return false;
+            String path = referrer.getPath();
+            return path.isEmpty() || path.equals("/") || path.equals(frame.getPath());
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static List<MediaTransfer.Source> discoverPlayer(String player, String pageUrl, String userAgent) {
+        return PlayerMedia.discover(player, pageUrl, userAgent,
+            uri -> CookieManager.getInstance().getCookie(uri.toString()));
+    }
+
+    private static List<VideoChoices.Option> rank(List<MediaTransfer.Source> videos,
+                                                   Map<String, String> resolutions) {
+        return VideoChoices.rank(videos, resolutions,
+            uri -> CookieManager.getInstance().getCookie(uri.toString()));
+    }
+
+    private void chooseSeason() {
+        if (season.isRunning()) {
+            season.cancel();
+            return;
+        }
+        if (choosingSeason) return;
+        choosingSeason = true;
+        int currentPage = page;
+        season.inspect(catalog -> {
+            choosingSeason = false;
+            if (isDestroyed() || currentPage != page || !hasWindowFocus()) return;
+            if (catalog == null || catalog.episodes().size() < 2) {
+                status.setText("Ouvre une page de saison contenant plusieurs épisodes.");
+                return;
+            }
+            List<SeasonBatch.Episode> entries = catalog.episodes();
+            String[] labels = entries.stream().map(SeasonBatch.Episode::title).toArray(String[]::new);
+            boolean[] checked = new boolean[entries.size()];
+            java.util.Arrays.fill(checked, true);
+            AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Télécharger la saison")
+                .setMultiChoiceItems(labels, checked, (popup, index, value) -> checked[index] = value)
+                .setPositiveButton("Lancer les téléchargements", null)
+                .setNegativeButton("Annuler", null).show();
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                List<SeasonBatch.Episode> selected = new ArrayList<>();
+                for (int i = 0; i < entries.size(); i++) if (checked[i]) selected.add(entries.get(i));
+                if (selected.isEmpty()) {
+                    android.widget.Toast.makeText(this, "Choisis au moins un épisode.",
+                        android.widget.Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                dialog.dismiss();
+                startSeason(catalog, selected);
+            });
+        });
+    }
+
+    private void startSeason(SeasonBatch.Catalog catalog, List<SeasonBatch.Episode> chosen) {
+        String series = browser.getTitle() == null ? catalog.title() : browser.getTitle();
+        String userAgent = browser.getSettings().getUserAgentString();
+        download.setEnabled(false);
+        seasonButton.setText("Arrêter la détection de la saison");
+
+        season.start(catalog, chosen, new SeasonBatch.Listener() {
+            private final Set<String> previous = new HashSet<>();
+            private SeasonBatch.Episode scanning;
+            private List<VideoChoices.Option> ranked;
+            private final List<MediaTransfer.Source> discoveredTracks = new ArrayList<>();
+            private String rankedPlayer;
+            private List<MediaTransfer.Source> lastObserved;
+            private long selectedAt;
+            private boolean probing;
+
+            @Override
+            public void onSelecting(SeasonBatch.Episode entry, int ordinal, int total) {
+                selectedAt = 0;
+                if (ordinal > 1 || entry.index() != catalog.selectedIndex()) {
+                    selectedAt = System.currentTimeMillis();
+                    previous.addAll(sources.keySet());
+                    sources.clear();
+                    sourceTimes.clear();
+                }
+                scanning = entry;
+                probing = false;
+                ranked = null;
+                rankedPlayer = "";
+                lastObserved = null;
+                discoveredTracks.clear();
+                status.setText("Garde Clideo ouvert pendant la détection · " + ordinal + " / " + total
+                    + " · " + entry.title());
+            }
+
+            @Override
+            public boolean onPoll(SeasonBatch.Episode entry, String playerUrl, long elapsedMs,
+                                  boolean lastAttempt) {
+                List<MediaTransfer.Source> videos = new ArrayList<>();
+                List<MediaTransfer.Source> tracks = new ArrayList<>();
+                for (MediaTransfer.Source source : sources.values()) {
+                    String url = source.uri().toString();
+                    if (previous.contains(url) || sourceTimes.getOrDefault(url, 0L) < selectedAt
+                            || !matchesPlayer(source, playerUrl)) continue;
+                    (isSubtitle(source.kind()) ? tracks : videos).add(source);
+                }
+                if (!playerUrl.equals(rankedPlayer)) {
+                    rankedPlayer = playerUrl;
+                    ranked = null;
+                    probing = false;
+                    lastObserved = null;
+                    discoveredTracks.clear();
+                }
+                if (!probing && (ranked == null || ranked.isEmpty())
+                        && !videos.equals(lastObserved)) {
+                    probing = true;
+                    boolean firstProbe = lastObserved == null;
+                    lastObserved = videos;
+                    Set<String> alreadySeen = new HashSet<>(previous);
+                    qualityWorker.execute(() -> {
+                        List<MediaTransfer.Source> rawVideo = new ArrayList<>();
+                        List<MediaTransfer.Source> embeddedTracks = new ArrayList<>();
+                        if (firstProbe) {
+                            for (MediaTransfer.Source source : discoverPlayer(playerUrl, catalog.document(), userAgent)) {
+                                if (alreadySeen.contains(source.uri().toString())) continue;
+                                (isSubtitle(source.kind()) ? embeddedTracks : rawVideo).add(source);
+                            }
+                        }
+                        var choices = rank(rawVideo.isEmpty() ? videos : rawVideo, java.util.Collections.emptyMap());
+                        if (choices.isEmpty() && !rawVideo.isEmpty()) choices = rank(videos, java.util.Collections.emptyMap());
+                        var selectedChoices = choices;
+                        runOnUiThread(() -> {
+                            if (scanning != entry || !season.isRunning() || !playerUrl.equals(rankedPlayer)) return;
+                            discoveredTracks.clear();
+                            discoveredTracks.addAll(embeddedTracks);
+                            ranked = selectedChoices;
+                            probing = false;
+                        });
+                    });
+                }
+                if (ranked == null || ranked.isEmpty()) return false;
+                var video = ranked.get(0).source();
+                tracks.addAll(discoveredTracks);
+                try {
+                    DownloadService.enqueue(MainActivity.this, mediaTitle(series, entry.title()), video,
+                        subtitlesFor(video, tracks));
+                } catch (RuntimeException e) {
+                    return false;
+                }
+                previous.add(video.uri().toString());
+                return true;
+            }
+
+            @Override
+            public void onFinished(int queued, List<SeasonBatch.Episode> failed, boolean cancelled) {
+                scanning = null;
+                download.setEnabled(true);
+                seasonButton.setText("Télécharger des épisodes");
+                String summary = queued + (queued == 1 ? " épisode ajouté" : " épisodes ajoutés");
+                if (cancelled) summary += " · Détection arrêtée";
+                if (!failed.isEmpty()) summary += " · " + failed.size() + " non détectés";
+                status.setText(summary);
+                if (!cancelled && !failed.isEmpty() && !isDestroyed() && hasWindowFocus()) {
+                    String[] missing = failed.stream().map(SeasonBatch.Episode::title).toArray(String[]::new);
+                    new AlertDialog.Builder(MainActivity.this).setTitle(summary)
+                        .setMessage("À réessayer avec un autre lecteur :\n" + String.join("\n", missing))
+                        .setPositiveButton("Fermer", null).show();
+                } else if (queued > 0 && !cancelled && hasWindowFocus()) {
+                    askNotificationPermission();
+                }
+            }
+        });
     }
 
     private String describe(MediaTransfer.Source source) {
@@ -300,11 +672,11 @@ public final class MainActivity extends Activity {
             + (file.isEmpty() ? "" : " · " + file);
     }
 
-    private void chooseSubtitles(MediaTransfer.Source video, List<MediaTransfer.Source> tracks) {
+    private void chooseSubtitles(String title, String quality, MediaTransfer.Source video, List<MediaTransfer.Source> tracks) {
         if (tracks.isEmpty()) {
-            new AlertDialog.Builder(this).setTitle("Télécharger la vidéo")
-                .setMessage("Aucune piste séparée détectée. Les sous-titres intégrés à la vidéo sont conservés.")
-                .setPositiveButton("Télécharger", (dialog, item) -> save(video, new ArrayList<>()))
+            new AlertDialog.Builder(this).setTitle(title)
+                .setMessage(quality)
+                .setPositiveButton("Télécharger", (dialog, item) -> save(title, video, new ArrayList<>()))
                 .setNegativeButton("Annuler", null).show();
             return;
         }
@@ -315,114 +687,125 @@ public final class MainActivity extends Activity {
             .setPositiveButton("Télécharger", (dialog, item) -> {
                 List<MediaTransfer.Source> included = new ArrayList<>();
                 for (int i = 0; i < tracks.size(); i++) if (selected[i]) included.add(tracks.get(i));
-                save(video, included);
+                save(title, video, included);
             }).setNegativeButton("Annuler", null).show();
     }
 
-    private void save(MediaTransfer.Source video, List<MediaTransfer.Source> tracks) {
-        if (busy) return;
-        busy = true;
-        download.setEnabled(false);
-        String pageTitle = browser.getTitle();
-        String title = pageTitle == null ? "" : pageTitle.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", " ").trim();
+    private static String mediaTitle(String pageTitle, String episode) {
+        String title = pageTitle == null ? "" : DownloadLibrary.displayTitle(pageTitle)
+            .replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", " ").trim();
         if (title.isEmpty()) title = "Vidéo";
         if (title.length() > 70) title = title.substring(0, 70);
-        String base = title + " " + new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT)
-            .format(new java.util.Date());
-        status.setText("Téléchargement en cours. Garde cette appli ouverte.");
-        worker.execute(() -> {
-            List<Uri> files = new ArrayList<>();
-            File[] transport = new File[1];
-            try {
-                MediaTransfer.Result result = transfer.save(video, file -> {
-                    if (!file.extension().equals("ts")) return pendingFile(base, file, files);
-                    transport[0] = File.createTempFile("stream-", ".ts", getCacheDir());
-                    return new FileOutputStream(transport[0]);
-                }, this::updateStatus);
-                if (transport[0] != null) {
-                    updateStatus("Préparation du fichier MP4…");
-                    Uri uri = createPendingFile(base, new MediaTransfer.Result("mp4", "video/mp4", ""), files);
-                    try (var descriptor = getContentResolver().openFileDescriptor(uri, "rw")) {
-                        if (descriptor == null) throw new IOException("Impossible de créer le MP4.");
-                        TsToMp4.copy(transport[0], descriptor.getFileDescriptor());
-                    }
-                }
-                for (int i = 0; i < tracks.size(); i++) {
-                    String name = tracks.size() == 1 ? base : base + "." + (i + 1);
-                    transfer.save(tracks.get(i), file -> pendingFile(name, file, files), progress -> {});
-                }
-                ContentValues visible = new ContentValues();
-                visible.put(MediaStore.Downloads.IS_PENDING, 0);
-                for (Uri uri : files) {
-                    if (getContentResolver().update(uri, visible, null, null) != 1) {
-                        throw new IOException("Publication du fichier impossible.");
-                    }
-                }
-                finishDownload("Enregistré dans Téléchargements"
-                    + (result.quality().isEmpty() ? "." : " · " + result.quality() + "."));
-            } catch (IOException | RuntimeException e) {
-                for (Uri uri : files) {
-                    try { getContentResolver().delete(uri, null, null); }
-                    catch (RuntimeException ignored) {}
-                }
-                String message = e.getLocalizedMessage();
-                finishDownload("Échec du téléchargement" + (message == null ? "." : " · " + message));
-            } finally {
-                if (transport[0] != null) transport[0].delete();
-            }
-        });
+        episode = episode.replaceFirst("(?i)^Episode", "Épisode")
+            .replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", " ").trim();
+        if (episode.length() > 45) episode = episode.substring(0, 45);
+        if (!episode.isEmpty() && !title.toLowerCase(Locale.ROOT).endsWith(episode.toLowerCase(Locale.ROOT))) {
+            title += " - " + episode;
+        }
+        return title;
     }
 
-    private OutputStream pendingFile(String base, MediaTransfer.Result file, List<Uri> files) throws IOException {
-        Uri uri = createPendingFile(base, file, files);
-        OutputStream output = getContentResolver().openOutputStream(uri, "w");
-        if (output == null) throw new IOException("Impossible d’ouvrir le fichier.");
-        return output;
+    private void save(String title, MediaTransfer.Source video, List<MediaTransfer.Source> tracks) {
+        try {
+            DownloadService.enqueue(this, title, video, tracks);
+            status.setText("Téléchargement ajouté.");
+        } catch (RuntimeException e) {
+            status.setText("Impossible de démarrer le téléchargement.");
+            return;
+        }
+        askNotificationPermission();
     }
 
-    private Uri createPendingFile(String base, MediaTransfer.Result file, List<Uri> files) throws IOException {
-        ContentValues metadata = new ContentValues();
-        metadata.put(MediaStore.Downloads.DISPLAY_NAME, base + "." + file.extension());
-        metadata.put(MediaStore.Downloads.MIME_TYPE, file.mime());
-        metadata.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Video Android");
-        metadata.put(MediaStore.Downloads.IS_PENDING, 1);
-        Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, metadata);
-        if (uri == null) throw new IOException("Impossible de créer le fichier.");
-        files.add(uri);
-        return uri;
+    private void askNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED
+                && !getPreferences(MODE_PRIVATE).getBoolean("askedForTransfers", false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("askedForTransfers", true).apply();
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
     }
 
-    private void updateStatus(String message) {
-        runOnUiThread(() -> {
-            if (!isDestroyed()) status.setText(message);
-        });
+    private void showTransferProgress() {
+        List<String> jobs = DownloadService.progress();
+        String result = DownloadService.lastResult();
+        boolean active = !jobs.isEmpty();
+        progress.setVisibility(active ? View.VISIBLE : View.GONE);
+        transfersButton.setVisibility(active ? View.VISIBLE : View.GONE);
+        String count = jobs.size() == 1 ? "1 transfert" : jobs.size() + " transferts";
+        transfersButton.setText(count);
+        libraryStatus.setText(active ? count + " · Voir la progression" : result);
+        libraryStatus.setClickable(active);
+        libraryStatus.setVisibility(active || !result.isEmpty() ? View.VISIBLE : View.GONE);
+        if (transfersDialog != null && transfersDialog.isShowing()) {
+            transfersDialog.setMessage(active ? String.join("\n\n", jobs) : result);
+        }
+        long revision = DownloadService.libraryRevision();
+        if (libraryVisible && revision != shownLibraryRevision) library.refresh();
+        shownLibraryRevision = revision;
     }
 
-    private void finishDownload(String message) {
-        runOnUiThread(() -> {
-            if (isDestroyed()) return;
-            busy = false;
-            download.setEnabled(true);
-            status.setText(message);
-        });
+    private void showTransfers() {
+        List<String> jobs = DownloadService.progress();
+        if (jobs.isEmpty()) return;
+        transfersDialog = new AlertDialog.Builder(this).setTitle("Téléchargements")
+            .setMessage(String.join("\n\n", jobs))
+            .setPositiveButton("Fermer", null).show();
+        transfersDialog.setOnDismissListener(dialog -> transfersDialog = null);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (DownloadService.OPEN_DOWNLOADS.equals(intent.getAction())) showLibrary(true);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        DownloadService.observe(transferObserver);
+    }
+
+    @Override
+    protected void onStop() {
+        season.cancel();
+        DownloadService.forget(transferObserver);
+        super.onStop();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (libraryVisible) library.refresh();
+        else browser.onResume();
+    }
+
+    @Override
+    protected void onPause() {
+        browser.onPause();
+        super.onPause();
     }
 
     @Override
     public void onBackPressed() {
-        if (browser.canGoBack()) browser.goBack();
-        else if (busy) status.setText("Le téléchargement est encore en cours.");
+        if (season.isRunning()) season.cancel();
+        else if (libraryVisible) showLibrary(false);
+        else if (browser.canGoBack()) browser.goBack();
         else super.onBackPressed();
     }
 
     @Override
     protected void onSaveInstanceState(Bundle state) {
         browser.saveState(state);
+        state.putBoolean("library", libraryVisible);
         super.onSaveInstanceState(state);
     }
 
     @Override
     protected void onDestroy() {
-        worker.shutdownNow();
+        season.cancel();
+        qualityWorker.shutdownNow();
+        library.close();
         ((LinearLayout) browser.getParent()).removeView(browser);
         browser.destroy();
         super.onDestroy();
