@@ -153,8 +153,8 @@ public final class MainActivity extends Activity {
         address = new EditText(this);
         address.setSingleLine();
         address.setTextSize(14);
-        address.setHint("Adresse HTTPS");
-        address.setContentDescription("Adresse du site");
+        address.setHint("Rechercher ou saisir une adresse");
+        address.setContentDescription("Recherche ou adresse du site");
         address.setTextColor(TEXT);
         address.setHintTextColor(MUTED);
         var addressBackground = surface(this, PANEL, 13);
@@ -165,9 +165,16 @@ public final class MainActivity extends Activity {
         address.setSelectAllOnFocus(true);
         address.setImeOptions(EditorInfo.IME_ACTION_GO);
         address.setOnEditorActionListener((view, action, event) -> {
-            if (action != EditorInfo.IME_ACTION_GO) return false;
-            navigate();
-            return true;
+            if (event != null && (event.getKeyCode() == android.view.KeyEvent.KEYCODE_ENTER
+                    || event.getKeyCode() == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_UP) navigate();
+                return true;
+            }
+            if (action == EditorInfo.IME_ACTION_GO || action == EditorInfo.IME_ACTION_SEARCH) {
+                navigate();
+                return true;
+            }
+            return false;
         });
         LinearLayout.LayoutParams addressParams = new LinearLayout.LayoutParams(0, dp(48), 1);
         addressParams.setMargins(dp(7), 0, dp(7), 0);
@@ -180,7 +187,9 @@ public final class MainActivity extends Activity {
         browser = new WebView(this);
         browser.getSettings().setJavaScriptEnabled(true);
         browser.getSettings().setDomStorageEnabled(true);
-        browser.getSettings().setSupportMultipleWindows(true);
+        browser.getSettings().setSupportMultipleWindows(false);
+        browser.getSettings().setBuiltInZoomControls(true);
+        browser.getSettings().setDisplayZoomControls(false);
         browser.getSettings().setAllowFileAccess(false);
         browser.getSettings().setAllowContentAccess(false);
         browser.setWebChromeClient(new WebChromeClient());
@@ -188,11 +197,7 @@ public final class MainActivity extends Activity {
         browser.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                if (!"https".equalsIgnoreCase(request.getUrl().getScheme())) return true;
-                if (!request.isForMainFrame() || view.getUrl() == null) return false;
-                String currentHost = Uri.parse(view.getUrl()).getHost();
-                String destinationHost = request.getUrl().getHost();
-                return currentHost != null && !currentHost.equalsIgnoreCase(destinationHost);
+                return !BrowserAddress.isWebScheme(request.getUrl().getScheme());
             }
 
             @Override
@@ -202,8 +207,22 @@ public final class MainActivity extends Activity {
                 sourceTimes.clear();
                 if (season != null) season.cancel();
                 if (seasonButton != null) seasonButton.setVisibility(View.GONE);
-                address.setText(url);
+                if (!address.hasFocus()) address.setText(url);
                 status.setText("Lance une vidéo pour la détecter.");
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                if (url != null && !address.hasFocus()
+                        && BrowserAddress.isWebScheme(Uri.parse(url).getScheme())) address.setText(url);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                                        android.webkit.WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    status.setText("Page inaccessible. Vérifie l’adresse ou ta connexion.");
+                }
             }
 
             @Override
@@ -520,12 +539,7 @@ public final class MainActivity extends Activity {
 
     private static String intentAddress(Intent intent) {
         if (!Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) return null;
-        String address = intent.getDataString();
-        try {
-            return MediaTransfer.https(URI.create(address)) ? address : null;
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
+        return BrowserAddress.explicitAddress(intent.getDataString());
     }
 
     private static String header(WebResourceRequest request, String name) {
@@ -539,14 +553,14 @@ public final class MainActivity extends Activity {
     }
 
     private void navigate() {
-        String destination = address.getText().toString().trim();
-        if (!destination.contains("://")) destination = "https://" + destination;
         try {
-            if (!MediaTransfer.https(URI.create(destination))) throw new IllegalArgumentException();
+            String destination = BrowserAddress.destination(address.getText().toString());
+            if (destination == null) return;
             hideBrowserKeyboard();
+            browser.requestFocus();
             browser.loadUrl(destination);
         } catch (IllegalArgumentException e) {
-            status.setText("Entre une adresse HTTPS valide.");
+            status.setText("Saisis une recherche ou une adresse web valide.");
         }
     }
 

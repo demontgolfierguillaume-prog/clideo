@@ -4,7 +4,7 @@ Application Android pour détecter une vidéo pendant la lecture et l’enregist
 
 ## Utilisation
 
-1. Dans **Naviguer**, ouvre une page HTTPS et lance la vidéo.
+1. Dans **Naviguer**, tape le nom d’un site, des mots-clés ou une adresse. Les mots-clés ouvrent une recherche Google dans Clideo. Ouvre le résultat de ton choix puis lance la vidéo.
 2. Touche **Télécharger la vidéo**. Choisis la résolution parmi celles que le lecteur expose. Certains lecteurs ne proposent qu’une seule qualité ou une résolution inconnue.
 3. Touche **Télécharger**. Deux vidéos peuvent être téléchargées en parallèle, même si tu passes à une autre appli. Les suivantes attendent leur tour. Chaque flux HLS récupère jusqu’à cinq segments en parallèle.
 4. Dans l’onglet **Téléchargements**, touche la vidéo pour la lire hors ligne dans Clideo. Les fichiers restent aussi accessibles dans **Mes fichiers → Téléchargements → Video Android**.
