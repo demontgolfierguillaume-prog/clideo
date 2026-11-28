@@ -67,6 +67,7 @@ public final class DownloadService extends Service {
         final String title;
         final MediaTransfer.Source video;
         final List<MediaTransfer.Source> subtitles;
+        final int requestedHeight;
         final Semaphore slots;
         State state = State.WAITING;
         String stage = "Connexion…";
@@ -79,7 +80,8 @@ public final class DownloadService extends Service {
         private Thread thread;
 
         Job(String title, MediaTransfer.Source video, List<MediaTransfer.Source> subtitles,
-                Semaphore slots) {
+                Semaphore slots, int requestedHeight) {
+            this.requestedHeight = requestedHeight;
             this.title = title;
             this.video = video;
             this.subtitles = subtitles;
@@ -193,10 +195,11 @@ public final class DownloadService extends Service {
     }
 
     static void enqueue(Context context, String title, MediaTransfer.Source video,
-                        List<MediaTransfer.Source> subtitles) {
+                        List<MediaTransfer.Source> subtitles, int requestedHeight) {
         Intent command = new Intent(context, DownloadService.class);
         command.putExtra("title", title);
         command.putExtra("video", pack(video));
+        command.putExtra("requestedHeight", requestedHeight);
         ArrayList<Bundle> tracks = new ArrayList<>();
         for (MediaTransfer.Source subtitle : subtitles) tracks.add(pack(subtitle));
         command.putParcelableArrayListExtra("tracks", tracks);
@@ -249,7 +252,8 @@ public final class DownloadService extends Service {
             ArrayList<Bundle> tracks = intent.getParcelableArrayListExtra("tracks");
             List<MediaTransfer.Source> subtitles = new ArrayList<>();
             for (Bundle track : tracks) subtitles.add(unpack(track));
-            Job job = new Job(intent.getStringExtra("title"), unpack(intent.getBundleExtra("video")), subtitles, slots);
+            Job job = new Job(intent.getStringExtra("title"), unpack(intent.getBundleExtra("video")), subtitles, slots,
+                intent.getIntExtra("requestedHeight", 0));
             jobs.put(job.id, job);
         }
         startWaiting();
@@ -363,7 +367,7 @@ public final class DownloadService extends Service {
                     lastUpdate[0] = now;
                     stage(job, message);
                 }
-            });
+            }, job.requestedHeight, getCacheDir());
             if (transport[0] != null) {
                 stage(job, "Préparation du MP4…");
                 Uri uri = createPendingFile(base, new MediaTransfer.Result("mp4", "video/mp4", ""), files);

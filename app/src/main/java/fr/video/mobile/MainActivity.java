@@ -1,5 +1,8 @@
 package fr.video.mobile;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
@@ -10,9 +13,12 @@ import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.VelocityTracker;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
@@ -63,6 +69,9 @@ public final class MainActivity extends Activity {
     private boolean swipeCandidate;
     private boolean swipeIntercepted;
     private Tab swipeTarget;
+    private int swipeDirection;
+    private VelocityTracker swipeVelocity;
+    private ValueAnimator swipeAnimator;
     private EditText address;
     private TextView status;
     private TextView libraryStatus;
@@ -125,6 +134,7 @@ public final class MainActivity extends Activity {
         root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
         browserPage = new LinearLayout(this);
         browserPage.setOrientation(LinearLayout.VERTICAL);
+        browserPage.setBackgroundColor(BACKGROUND);
         pages.addView(browserPage, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout controls = new LinearLayout(this);
@@ -314,10 +324,9 @@ public final class MainActivity extends Activity {
     }
 
     private void selectTab(Tab tab) {
+        clearSwipePreview();
         selectedTab = tab;
-        libraryPage.setVisibility(tab == Tab.LIBRARY ? View.VISIBLE : View.GONE);
-        transferPanel.view().setVisibility(tab == Tab.TRANSFERS ? View.VISIBLE : View.GONE);
-        updateBrowserForTab();
+        updatePageVisibility();
         paintTab(browserTab, Tab.BROWSER);
         paintTab(libraryTab, Tab.LIBRARY);
         paintTab(transfersTab, Tab.TRANSFERS);
@@ -326,11 +335,17 @@ public final class MainActivity extends Activity {
         else if (tab == Tab.TRANSFERS) transferPanel.update(DownloadService.rows());
     }
 
+    private void updatePageVisibility() {
+        libraryPage.setVisibility(selectedTab == Tab.LIBRARY ? View.VISIBLE : View.GONE);
+        transferPanel.view().setVisibility(selectedTab == Tab.TRANSFERS ? View.VISIBLE : View.GONE);
+        updateBrowserForTab();
+    }
+
     private void updateBrowserForTab() {
         boolean browsing = selectedTab == Tab.BROWSER;
         // A live batch uses the page's own player. Keep it laid out beneath the selected tab.
         boolean live = browsing || season.isRunning();
-        browserPage.setVisibility(live ? View.VISIBLE : View.GONE);
+        browserPage.setVisibility(live || swipeTarget == Tab.BROWSER ? View.VISIBLE : View.GONE);
         browserPage.setImportantForAccessibility(browsing ? View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         browserPage.setDescendantFocusability(browsing ? ViewGroup.FOCUS_AFTER_DESCENDANTS
@@ -344,54 +359,148 @@ public final class MainActivity extends Activity {
     @Override
     public boolean dispatchTouchEvent(MotionEvent event) {
         int action = event.getActionMasked();
+        if (swipeAnimator != null) {
+            if (action == MotionEvent.ACTION_DOWN) swipeIntercepted = true;
+            return true;
+        }
         if (action == MotionEvent.ACTION_DOWN) {
             swipeX = event.getRawX();
             swipeY = event.getRawY();
-            swipeTarget = null;
             swipeIntercepted = false;
             var bounds = new android.graphics.Rect();
             swipeCandidate = pages != null && pages.getGlobalVisibleRect(bounds)
                 && bounds.contains((int) swipeX, (int) swipeY)
                 && swipeX > bounds.left + dp(18) && swipeX < bounds.right - dp(18);
-            if (swipeCandidate && selectedTab == Tab.BROWSER && address.hasFocus()
+            if (swipeCandidate && selectedTab == Tab.BROWSER
                     && address.getGlobalVisibleRect(bounds) && bounds.contains((int) swipeX, (int) swipeY)) {
                 swipeCandidate = false;
             }
-        } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            clearSwipeVelocity();
+            if (swipeCandidate) swipeVelocity = VelocityTracker.obtain();
+        }
+        if (swipeVelocity != null) swipeVelocity.addMovement(event);
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
             swipeCandidate = false;
-            swipeTarget = null;
+            if (swipeTarget != null) settleSwipe(false);
+            else clearSwipeVelocity();
         } else if (action == MotionEvent.ACTION_MOVE && swipeCandidate && !swipeIntercepted) {
             float horizontal = event.getRawX() - swipeX;
             float vertical = Math.abs(event.getRawY() - swipeY);
             float distance = Math.abs(horizontal);
-            if ((vertical > dp(18) && vertical > distance) || event.getEventTime() - event.getDownTime() > 650) {
+            int slop = ViewConfiguration.get(this).getScaledTouchSlop();
+            if ((vertical > slop && vertical > distance) || event.getEventTime() - event.getDownTime() > 650) {
                 swipeCandidate = false;
-            } else if (distance >= dp(58) && distance > vertical * 1.65f) {
+                clearSwipeVelocity();
+            } else if (distance >= Math.max(dp(12), slop) && distance > vertical * 1.5f) {
                 int direction = horizontal < 0 ? 1 : -1;
                 int target = selectedTab.ordinal() + direction;
                 swipeCandidate = false;
-                if (target >= 0 && target < Tab.values().length
+                if (pages.getWidth() > 0 && target >= 0 && target < Tab.values().length
                         && (selectedTab != Tab.BROWSER || !browser.canScrollHorizontally(direction))) {
-                    swipeTarget = Tab.values()[target];
                     swipeIntercepted = true;
                     MotionEvent cancel = MotionEvent.obtain(event);
                     cancel.setAction(MotionEvent.ACTION_CANCEL);
                     try { super.dispatchTouchEvent(cancel); }
                     finally { cancel.recycle(); }
+                    swipeTarget = Tab.values()[target];
+                    swipeDirection = direction;
+                    positionSwipe(0);
+                    View incoming = pageFor(swipeTarget);
+                    incoming.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+                    incoming.setVisibility(View.VISIBLE);
+                    if (swipeTarget == Tab.TRANSFERS) transferPanel.update(DownloadService.rows());
+                } else {
+                    clearSwipeVelocity();
                 }
             }
         }
-        if (!swipeIntercepted) return super.dispatchTouchEvent(event);
-        if (action == MotionEvent.ACTION_UP) {
-            Tab target = swipeTarget;
-            swipeTarget = null;
-            swipeIntercepted = false;
-            if (target != null) selectTab(target);
-        } else if (action == MotionEvent.ACTION_CANCEL) {
-            swipeTarget = null;
-            swipeIntercepted = false;
+        if (!swipeIntercepted) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) clearSwipeVelocity();
+            return super.dispatchTouchEvent(event);
+        }
+        if (swipeTarget != null) {
+            if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP) {
+                float width = pages.getWidth();
+                float distance = Math.max(0, Math.min(width, (swipeX - event.getRawX()) * swipeDirection));
+                positionSwipe(-swipeDirection * distance);
+                if (action == MotionEvent.ACTION_UP) {
+                    float velocity = 0;
+                    if (swipeVelocity != null) {
+                        swipeVelocity.computeCurrentVelocity(1_000);
+                        velocity = -swipeDirection * swipeVelocity.getXVelocity();
+                    }
+                    boolean passedThreshold = distance >= width / 3f
+                        || (distance >= dp(18) && velocity >= dp(500));
+                    settleSwipe(width > 0 && passedThreshold);
+                }
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                settleSwipe(false);
+            }
         }
         return true;
+    }
+
+    private View pageFor(Tab tab) {
+        return switch (tab) {
+            case BROWSER -> browserPage;
+            case LIBRARY -> libraryPage;
+            case TRANSFERS -> transferPanel.view();
+        };
+    }
+
+    private void positionSwipe(float offset) {
+        pageFor(selectedTab).setTranslationX(offset);
+        pageFor(swipeTarget).setTranslationX(offset + swipeDirection * pages.getWidth());
+    }
+
+    private void settleSwipe(boolean complete) {
+        clearSwipeVelocity();
+        Tab destination = complete ? swipeTarget : selectedTab;
+        float offset = pageFor(selectedTab).getTranslationX();
+        int width = pages.getWidth();
+        float stop = complete ? -swipeDirection * width : 0;
+        ValueAnimator animation = ValueAnimator.ofFloat(offset, stop);
+        swipeAnimator = animation;
+        float remaining = width == 0 ? 0 : Math.min(1, Math.abs(stop - offset) / width);
+        animation.setDuration((long) (100 + 130 * remaining));
+        animation.setInterpolator(new DecelerateInterpolator());
+        animation.addUpdateListener(value -> positionSwipe((float) value.getAnimatedValue()));
+        animation.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator ended) {
+                swipeAnimator = null;
+                if (complete) {
+                    selectTab(destination);
+                } else {
+                    clearSwipePreview();
+                    updatePageVisibility();
+                }
+            }
+        });
+        animation.start();
+    }
+
+    private void clearSwipePreview() {
+        if (swipeAnimator != null) {
+            swipeAnimator.removeAllListeners();
+            swipeAnimator.cancel();
+            swipeAnimator = null;
+        }
+        if (swipeTarget != null) {
+            pageFor(selectedTab).setTranslationX(0);
+            View preview = pageFor(swipeTarget);
+            preview.setTranslationX(0);
+            preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            swipeTarget = null;
+        }
+        swipeCandidate = false;
+        clearSwipeVelocity();
+    }
+
+    private void clearSwipeVelocity() {
+        if (swipeVelocity == null) return;
+        swipeVelocity.recycle();
+        swipeVelocity = null;
     }
 
     private void paintTab(Button button, Tab tab) {
@@ -570,19 +679,21 @@ public final class MainActivity extends Activity {
                     status.setText("Aucune vidéo compatible détectée. Lance la lecture ou essaie un autre lecteur.");
                     return;
                 }
-                status.setText("Choisis la qualité à télécharger.");
+                status.setText("Choisis la résolution à télécharger.");
+                Map<String, Integer> countsByQuality = new HashMap<>();
+                for (var choice : choices) countsByQuality.merge(choice.quality(), 1, Integer::sum);
                 String[] labels = new String[choices.size()];
                 for (int i = 0; i < choices.size(); i++) {
                     var choice = choices.get(i);
-                    labels[i] = title + "\n" + choice.quality()
-                        + (i == 0 && choices.size() > 1 && (choice.height() > 0 || choice.master())
-                            ? " · Conseillé" : "")
-                        + (choices.size() > 1 ? " · Source " + (i + 1) : "");
+                    labels[i] = choice.quality();
+                    if (countsByQuality.get(choice.quality()) > 1) {
+                        labels[i] += " · " + choice.source().uri().getHost() + " · Source " + (i + 1);
+                    }
                 }
-                new AlertDialog.Builder(this).setTitle("Télécharger")
+                new AlertDialog.Builder(this).setTitle(title)
                     .setItems(labels, (dialog, item) -> {
                         var choice = choices.get(item);
-                        chooseSubtitles(title, choice.quality(), choice.source(),
+                        chooseSubtitles(title, choice,
                             subtitlesFor(choice.source(), subtitles));
                     }).setNegativeButton("Annuler", null).show();
             });
@@ -655,12 +766,24 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 dialog.dismiss();
-                startSeason(catalog, selected);
+                chooseSeasonResolution(catalog, selected);
             });
         });
     }
 
-    private void startSeason(SeasonBatch.Catalog catalog, List<SeasonBatch.Episode> chosen) {
+    private void chooseSeasonResolution(SeasonBatch.Catalog catalog, List<SeasonBatch.Episode> selected) {
+        int[] heights = {0, 2160, 1080, 720, 480};
+        String[] options = {"Meilleure disponible", "2160p maximum", "1080p maximum",
+            "720p maximum", "480p maximum"};
+        int[] choice = {0};
+        new AlertDialog.Builder(this).setTitle("Résolution des épisodes")
+            .setSingleChoiceItems(options, 0, (dialog, index) -> choice[0] = index)
+            .setPositiveButton("Lancer", (dialog, which) ->
+                startSeason(catalog, selected, heights[choice[0]]))
+            .setNegativeButton("Annuler", null).show();
+    }
+
+    private void startSeason(SeasonBatch.Catalog catalog, List<SeasonBatch.Episode> chosen, int maxHeight) {
         String series = browser.getTitle() == null ? catalog.title() : browser.getTitle();
         String userAgent = browser.getSettings().getUserAgentString();
         pendingSeasonReport = "";
@@ -744,11 +867,18 @@ public final class MainActivity extends Activity {
                     });
                 }
                 if (ranked == null || ranked.isEmpty()) return false;
-                var video = ranked.get(0).source();
+                var option = ranked.stream()
+                    .filter(candidate -> maxHeight == 0 || candidate.height() > 0 && candidate.height() <= maxHeight)
+                    .findFirst().orElse(null);
+                if (option == null) {
+                    ranked = java.util.Collections.emptyList();
+                    return false;
+                }
+                var video = option.source();
                 tracks.addAll(discoveredTracks);
                 try {
                     DownloadService.enqueue(MainActivity.this, mediaTitle(series, entry.title()), video,
-                        subtitlesFor(video, tracks));
+                        subtitlesFor(video, tracks), option.selectedHeight());
                 } catch (RuntimeException e) {
                     return false;
                 }
@@ -763,7 +893,7 @@ public final class MainActivity extends Activity {
                 seasonButton.setText("Télécharger des épisodes");
                 String summary = queued + (queued == 1 ? " épisode ajouté" : " épisodes ajoutés");
                 if (cancelled) summary += " · Détection arrêtée";
-                if (!failed.isEmpty()) summary += " · " + failed.size() + " non détectés";
+                if (!failed.isEmpty()) summary += " · " + failed.size() + " non ajoutés";
                 status.setText(summary);
                 if (!cancelled) {
                     pendingSeasonReport = summary;
@@ -786,7 +916,8 @@ public final class MainActivity extends Activity {
         pendingSeasonReport = "";
         if (!missingSeasonEpisodes.isEmpty()) {
             new AlertDialog.Builder(this).setTitle(report)
-                .setMessage("À réessayer avec un autre lecteur :\n" + String.join("\n", missingSeasonEpisodes))
+                .setMessage("Essaie un autre lecteur ou une autre résolution pour ces épisodes :\n"
+                    + String.join("\n", missingSeasonEpisodes))
                 .setPositiveButton("Fermer", null).show();
         }
         missingSeasonEpisodes = java.util.Collections.emptyList();
@@ -800,11 +931,12 @@ public final class MainActivity extends Activity {
             + (file.isEmpty() ? "" : " · " + file);
     }
 
-    private void chooseSubtitles(String title, String quality, MediaTransfer.Source video, List<MediaTransfer.Source> tracks) {
+    private void chooseSubtitles(String title, VideoChoices.Option choice, List<MediaTransfer.Source> tracks) {
         if (tracks.isEmpty()) {
             new AlertDialog.Builder(this).setTitle(title)
-                .setMessage(quality)
-                .setPositiveButton("Télécharger", (dialog, item) -> save(title, video, new ArrayList<>()))
+                .setMessage(choice.quality())
+                .setPositiveButton("Télécharger", (dialog, item) ->
+                    save(title, choice, java.util.Collections.emptyList()))
                 .setNegativeButton("Annuler", null).show();
             return;
         }
@@ -815,7 +947,7 @@ public final class MainActivity extends Activity {
             .setPositiveButton("Télécharger", (dialog, item) -> {
                 List<MediaTransfer.Source> included = new ArrayList<>();
                 for (int i = 0; i < tracks.size(); i++) if (selected[i]) included.add(tracks.get(i));
-                save(title, video, included);
+                save(title, choice, included);
             }).setNegativeButton("Annuler", null).show();
     }
 
@@ -833,9 +965,9 @@ public final class MainActivity extends Activity {
         return title;
     }
 
-    private void save(String title, MediaTransfer.Source video, List<MediaTransfer.Source> tracks) {
+    private void save(String title, VideoChoices.Option choice, List<MediaTransfer.Source> tracks) {
         try {
-            DownloadService.enqueue(this, title, video, tracks);
+            DownloadService.enqueue(this, title, choice.source(), tracks, choice.selectedHeight());
             status.setText("Téléchargement ajouté.");
         } catch (RuntimeException e) {
             status.setText("Impossible de démarrer le téléchargement.");

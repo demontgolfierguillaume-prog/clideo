@@ -5,11 +5,11 @@ Application Android pour détecter une vidéo pendant la lecture et l’enregist
 ## Utilisation
 
 1. Dans **Naviguer**, ouvre une page HTTPS et lance la vidéo.
-2. Touche **Télécharger la vidéo**. Clideo affiche le titre et la résolution quand il peut la déterminer.
-3. Touche **Télécharger**. Deux vidéos peuvent être téléchargées en parallèle, même si tu passes à une autre appli. Les suivantes attendent leur tour.
+2. Touche **Télécharger la vidéo**. Choisis la résolution parmi celles que le lecteur expose. Certains lecteurs ne proposent qu’une seule qualité ou une résolution inconnue.
+3. Touche **Télécharger**. Deux vidéos peuvent être téléchargées en parallèle, même si tu passes à une autre appli. Les suivantes attendent leur tour. Chaque flux HLS récupère jusqu’à cinq segments en parallèle.
 4. Dans l’onglet **Téléchargements**, touche la vidéo pour la lire hors ligne dans Clideo. Les fichiers restent aussi accessibles dans **Mes fichiers → Téléchargements → Video Android**.
 
-Sur une page de saison Anime-Sama, **Télécharger des épisodes** permet de sélectionner plusieurs épisodes à la fois. Tu peux changer d’onglet pendant la détection. Si tu quittes l’application, elle reprend quand tu reviens et les transferts déjà lancés continuent en arrière-plan.
+Sur une page de saison Anime-Sama, **Télécharger des épisodes** permet de sélectionner plusieurs épisodes à la fois et de fixer une résolution maximale pour le lot. Tu peux changer d’onglet pendant la détection. Si tu quittes l’application, elle reprend quand tu reviens et les transferts déjà lancés continuent en arrière-plan.
 
 Glisse vers la gauche ou la droite pour parcourir les onglets. Dans **Téléchargements**, touche **Sélectionner** ou fais un appui long sur une vidéo pour en déplacer ou en supprimer plusieurs à la fois.
 

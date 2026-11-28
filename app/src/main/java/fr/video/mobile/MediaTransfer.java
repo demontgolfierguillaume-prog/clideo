@@ -2,6 +2,9 @@ package fr.video.mobile;
 
 import java.io.BufferedInputStream;
 import java.io.IOException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
@@ -11,11 +14,15 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 
 final class MediaTransfer {
+    private static final int PARALLEL_SEGMENTS = 5;
     record Source(URI uri, String referrer, String userAgent, String kind) {}
     record Manifest(URI uri, List<String> lines) {}
     record Variant(URI uri, int height, long bandwidth) {}
@@ -116,8 +123,13 @@ final class MediaTransfer {
     private HttpURLConnection connect(Source source, URI uri, long deadline,
                                       long offset, String validator) throws IOException {
         control.checkpoint();
+        return openConnection(source, uri, deadline, offset, validator);
+    }
+
+    private HttpURLConnection openConnection(Source source, URI uri, long deadline,
+                                             long offset, String validator) throws IOException {
         for (int redirects = 0; redirects < 8; redirects++) {
-            if (Thread.currentThread().isInterrupted()) throw new IOException("Téléchargement interrompu.");
+            control.checkCancelled();
             if (!https(uri)) throw new IOException("Adresse HTTPS non valide.");
             HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
             connection.setInstanceFollowRedirects(false);
@@ -155,6 +167,11 @@ final class MediaTransfer {
     }
 
     Result save(Source source, Destination destination, Consumer<String> progress) throws IOException {
+        return save(source, destination, progress, 0, null);
+    }
+
+    Result save(Source source, Destination destination, Consumer<String> progress,
+                int requestedHeight, File cacheDirectory) throws IOException {
         long connectedAtPause = control.pauses();
         HttpURLConnection connection = connect(source, source.uri());
         try (var input = new BufferedInputStream(connection.getInputStream())) {
@@ -165,7 +182,13 @@ final class MediaTransfer {
             input.reset();
             if (new String(magic, StandardCharsets.US_ASCII).startsWith("#EXTM3U")
                     || format.equals("m3u8") || source.kind().equals("m3u8")) {
-                return saveHls(source, readManifest(connection, input), destination, progress);
+                Manifest manifest = readManifest(connection, input);
+                input.close();
+                connection.disconnect();
+                return saveHls(source, manifest, destination, progress, requestedHeight, cacheDirectory);
+            }
+            if (requestedHeight > 0) {
+                throw new IOException("La résolution sélectionnée ne peut plus être vérifiée.");
             }
             if (format.isEmpty()) format = source.kind();
             if (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("text/html")) {
@@ -320,17 +343,27 @@ final class MediaTransfer {
     }
 
     private Result saveHls(Source source, Manifest manifest, Destination destination,
-            Consumer<String> progress) throws IOException {
+            Consumer<String> progress, int requestedHeight, File cacheDirectory) throws IOException {
         if (hasExternalTracks(manifest.lines())) {
             throw new IOException("Ce flux HLS sépare l’audio ou les sous-titres. Choisis un autre lecteur.");
         }
         List<Variant> variants = variants(manifest);
         String quality = "";
         if (!variants.isEmpty()) {
-            Variant best = variants.stream().max(Comparator.comparingInt(Variant::height)
-                .thenComparingLong(Variant::bandwidth)).orElseThrow(IllegalStateException::new);
-            if (best.height() > 0) quality = best.height() + "p";
-            manifest = fetchManifest(source, best.uri());
+            Variant selected = variants.stream()
+                .filter(variant -> https(variant.uri()))
+                .filter(variant -> requestedHeight == 0 || variant.height() == requestedHeight)
+                .max(Comparator.comparingInt(Variant::height).thenComparingLong(Variant::bandwidth))
+                .orElseThrow(() -> new IOException(requestedHeight > 0
+                    ? "La résolution " + requestedHeight + "p n’est plus disponible."
+                    : "Aucune variante HTTPS disponible."));
+            if (selected.height() > 0) quality = selected.height() + "p";
+            manifest = fetchManifest(source, selected.uri());
+            if (hasExternalTracks(manifest.lines())) {
+                throw new IOException("Ce flux HLS sépare l’audio ou les sous-titres.");
+            }
+        } else if (requestedHeight > 0) {
+            throw new IOException("La résolution sélectionnée ne peut plus être vérifiée.");
         }
 
         List<URI> segments = new ArrayList<>();
@@ -346,24 +379,114 @@ final class MediaTransfer {
 
         Result result = new Result("ts", "video/mp2t", quality);
         try (OutputStream output = destination.open(result)) {
-            for (int i = 0; i < segments.size(); i++) {
-                control.checkpoint();
-                progress.accept("Segments " + (i + 1) + " / " + segments.size());
-                HttpURLConnection connection = connect(source, segments.get(i));
-                try (InputStream input = new BufferedInputStream(connection.getInputStream())) {
-                    int sync = input.read();
-                    if (sync != 0x47) throw new IOException("Segment MPEG-TS non valide.");
-                    output.write(sync);
-                    long received = copySegment(input, output) + 1;
-                    long expected = connection.getContentLengthLong();
-                    if (expected > 0 && received != expected) {
-                        throw new IOException("Un segment est incomplet.");
-                    }
-                } finally {
-                    connection.disconnect();
+            progress.accept("Segments 0 / " + segments.size());
+            if (cacheDirectory != null && segments.size() > 1) {
+                saveSegmentsInParallel(source, segments, output, progress, cacheDirectory);
+            } else {
+                for (int i = 0; i < segments.size(); i++) {
+                    control.checkpoint();
+                    downloadSegment(source, segments.get(i), output);
+                    progress.accept("Segments " + (i + 1) + " / " + segments.size());
                 }
             }
         }
         return result;
+    }
+
+    private void saveSegmentsInParallel(Source source, List<URI> segments, OutputStream output,
+                                        Consumer<String> progress, File directory) throws IOException {
+        var workers = Executors.newFixedThreadPool(PARALLEL_SEGMENTS);
+        try {
+            // Only the transfer thread can yield its job slot. Let in-flight segments finish before pausing.
+            for (int start = 0; start < segments.size(); start += PARALLEL_SEGMENTS) {
+                control.checkpoint();
+                int end = Math.min(start + PARALLEL_SEGMENTS, segments.size());
+                List<SegmentPart> parts = new ArrayList<>();
+                List<Future<Void>> pending = new ArrayList<>();
+                try {
+                    for (int i = start; i < end; i++) {
+                        SegmentPart part = new SegmentPart(File.createTempFile("clideo-segment-", ".ts", directory));
+                        URI segment = segments.get(i);
+                        parts.add(part);
+                        pending.add(workers.submit(() -> {
+                            try (OutputStream partOutput = part.open()) {
+                                downloadSegment(source, segment, partOutput);
+                            } finally {
+                                part.finished();
+                            }
+                            return null;
+                        }));
+                    }
+                    for (int i = 0; i < pending.size(); i++) {
+                        awaitSegment(pending.get(i));
+                        try (InputStream input = new FileInputStream(parts.get(i).file)) {
+                            copySegment(input, output);
+                        }
+                        parts.get(i).discard();
+                        progress.accept("Segments " + (start + i + 1) + " / " + segments.size());
+                    }
+                } finally {
+                    for (Future<Void> future : pending) future.cancel(true);
+                    for (SegmentPart part : parts) part.discard();
+                }
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private static void awaitSegment(Future<Void> segment) throws IOException {
+        try {
+            segment.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Téléchargement annulé.", e);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException error) throw error;
+            throw new IOException("Impossible de télécharger un segment.", e.getCause());
+        }
+    }
+
+    private void downloadSegment(Source source, URI uri, OutputStream output) throws IOException {
+        HttpURLConnection connection = openConnection(source, uri, 0, 0, null);
+        try (InputStream input = new BufferedInputStream(connection.getInputStream())) {
+            int sync = input.read();
+            if (sync != 0x47) throw new IOException("Segment MPEG-TS non valide.");
+            output.write(sync);
+            long received = copySegment(input, output) + 1;
+            long expected = connection.getContentLengthLong();
+            if (expected > 0 && received != expected) {
+                throw new IOException("Un segment est incomplet.");
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static final class SegmentPart {
+        final File file;
+        private boolean writing;
+        private boolean discarded;
+
+        SegmentPart(File file) {
+            this.file = file;
+        }
+
+        synchronized OutputStream open() throws IOException {
+            if (discarded) throw new IOException("Téléchargement annulé.");
+            OutputStream output = new FileOutputStream(file);
+            writing = true;
+            return output;
+        }
+
+        synchronized void finished() {
+            writing = false;
+            if (discarded) file.delete();
+        }
+
+        synchronized void discard() {
+            discarded = true;
+            if (!writing) file.delete();
+        }
     }
 }
