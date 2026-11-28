@@ -9,7 +9,9 @@ Application Android pour détecter une vidéo pendant la lecture et l’enregist
 3. Touche **Télécharger**. Deux vidéos peuvent être téléchargées en parallèle, même si tu passes à une autre appli. Les suivantes attendent leur tour.
 4. Dans l’onglet **Téléchargements**, touche la vidéo pour la lire hors ligne dans Clideo. Les fichiers restent aussi accessibles dans **Mes fichiers → Téléchargements → Video Android**.
 
-Sur une page de saison Anime-Sama, **Télécharger des épisodes** permet de sélectionner plusieurs épisodes à la fois. Garde Clideo à l’écran pendant la détection. Les transferts déjà ajoutés se poursuivent quand tu changes d’application.
+Sur une page de saison Anime-Sama, **Télécharger des épisodes** permet de sélectionner plusieurs épisodes à la fois. Tu peux changer d’onglet pendant la détection. Si tu quittes l’application, elle reprend quand tu reviens et les transferts déjà lancés continuent en arrière-plan.
+
+Glisse vers la gauche ou la droite pour parcourir les onglets. Dans **Téléchargements**, touche **Sélectionner** ou fais un appui long sur une vidéo pour en déplacer ou en supprimer plusieurs à la fois.
 
 Dans **Transferts**, suis la progression et mets chaque téléchargement en pause, reprends-le ou annule-le. Dans la bibliothèque, le menu **⋮** permet aussi de supprimer une vidéo et ses sous-titres associés après confirmation.
 

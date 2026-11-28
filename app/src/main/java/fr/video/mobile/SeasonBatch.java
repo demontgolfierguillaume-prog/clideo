@@ -67,6 +67,14 @@ final class SeasonBatch {
         final List<Episode> failed = new ArrayList<>();
         int next;
         int queued;
+        long pausedAt;
+        long pausedDuration;
+        Runnable deferred;
+
+        long activeTime() {
+            long now = pausedAt == 0 ? SystemClock.elapsedRealtime() : pausedAt;
+            return now - pausedDuration;
+        }
 
         Run(Catalog catalog, List<Episode> episodes, Listener listener) {
             this.catalog = catalog;
@@ -143,6 +151,26 @@ final class SeasonBatch {
         if (current != null) finish(current, true);
     }
 
+    void pause() {
+        if (current != null && current.pausedAt == 0) current.pausedAt = SystemClock.elapsedRealtime();
+    }
+
+    void resume() {
+        Run run = current;
+        if (run == null || run.pausedAt == 0) return;
+        run.pausedDuration += SystemClock.elapsedRealtime() - run.pausedAt;
+        run.pausedAt = 0;
+        Runnable pending = run.deferred;
+        run.deferred = null;
+        if (pending != null) pending.run();
+    }
+
+    private void whenRunning(Run run, Runnable step) {
+        if (!active(run)) return;
+        if (run.pausedAt == 0) step.run();
+        else run.deferred = () -> whenRunning(run, step);
+    }
+
     private boolean sameDocument(Catalog catalog) {
         String location = browser.getUrl();
         return catalog.generation() == pageGeneration.getAsInt() && location != null
@@ -158,6 +186,10 @@ final class SeasonBatch {
 
     private void next(Run run) {
         if (!active(run)) return;
+        if (run.pausedAt != 0) {
+            run.deferred = () -> next(run);
+            return;
+        }
         if (run.next == run.episodes.size()) {
             finish(run, false);
             return;
@@ -165,7 +197,7 @@ final class SeasonBatch {
 
         Episode episode = run.episodes.get(run.next++);
         run.listener.onSelecting(episode, run.next, run.episodes.size());
-        long started = SystemClock.elapsedRealtime();
+        long started = run.activeTime();
         String select = String.format(Locale.ROOT, """
             (() => {
               if (location.href.split('#')[0] !== %s.split('#')[0]) return null;
@@ -184,8 +216,7 @@ final class SeasonBatch {
             })()
             """, JSONObject.quote(run.catalog.document()), episode.index());
 
-        browser.evaluateJavascript(select, response -> {
-            if (!active(run)) return;
+        browser.evaluateJavascript(select, response -> whenRunning(run, () -> {
             try {
                 JSONArray change = new JSONArray(response);
                 boolean changed = change.getBoolean(1);
@@ -194,14 +225,17 @@ final class SeasonBatch {
                 run.failed.add(episode);
                 next(run);
             }
-        });
+        }));
     }
 
     private void poll(Run run, Episode episode, String previousPlayer, long started) {
         if (!active(run)) return;
-        browser.evaluateJavascript(PLAYER, response -> {
-            if (!active(run)) return;
-            long elapsed = SystemClock.elapsedRealtime() - started;
+        if (run.pausedAt != 0) {
+            run.deferred = () -> poll(run, episode, previousPlayer, started);
+            return;
+        }
+        browser.evaluateJavascript(PLAYER, response -> whenRunning(run, () -> {
+            long elapsed = run.activeTime() - started;
             boolean timedOut = elapsed >= EPISODE_TIMEOUT_MS;
             try {
                 JSONArray state = new JSONArray(response);
@@ -222,7 +256,7 @@ final class SeasonBatch {
             } else {
                 handler.postDelayed(() -> poll(run, episode, previousPlayer, started), POLL_INTERVAL_MS);
             }
-        });
+        }));
     }
 
     private static <T> List<T> snapshot(List<T> entries) {

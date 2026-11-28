@@ -27,6 +27,7 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -66,6 +67,7 @@ final class DownloadLibrary {
     record Entry(Uri uri, String title, List<Uri> subtitles, String mime, long size, long added) {}
     private record Download(Uri uri, String name, String mime, long size, long added) {}
     private record Folder(String id, String name) {}
+    private record Deletion(Set<Uri> removed, String message) {}
     private static final Folder ALL = new Folder("", "Toutes les vidéos");
     private static final Folder INBOX = new Folder("inbox", "Sans dossier");
     private static final String FOLDER_PREFIX = "folder:";
@@ -82,6 +84,16 @@ final class DownloadLibrary {
         new ArrayBlockingQueue<>(24), new ThreadPoolExecutor.DiscardOldestPolicy());
     private final LruCache<Uri, Bitmap> thumbnails = new LruCache<>(40);
     private final Set<Uri> deleting = new HashSet<>();
+    private final Set<Uri> selected = new HashSet<>();
+    private final LinearLayout folderBar;
+    private final LinearLayout sortBar;
+    private final LinearLayout selectionBar;
+    private final Button selectButton;
+    private final TextView selectionCount;
+    private final Button selectAll;
+    private final Button moveSelected;
+    private final Button deleteSelected;
+    private boolean selecting;
     private final LinearLayout root;
     private final TextView count;
     private final TextView emptyTitle;
@@ -113,8 +125,15 @@ final class DownloadLibrary {
         header.setPadding(dp(16), dp(16), dp(16), dp(8));
         TextView title = label("Téléchargements", TEXT, 28, true);
         title.setAccessibilityHeading(true);
-        header.addView(title);
-        LinearLayout folderBar = new LinearLayout(context);
+        LinearLayout titleLine = new LinearLayout(context);
+        titleLine.setGravity(Gravity.CENTER_VERTICAL);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        titleLine.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        selectButton = action("Sélectionner", () -> setSelecting(true));
+        titleLine.addView(selectButton, new LinearLayout.LayoutParams(-2, dp(48)));
+        header.addView(titleLine);
+        folderBar = new LinearLayout(context);
         folderBar.setGravity(Gravity.CENTER_VERTICAL);
         folderPicker = action("", this::chooseFolder);
         folderBar.addView(folderPicker, new LinearLayout.LayoutParams(0, dp(48), 1));
@@ -126,15 +145,37 @@ final class DownloadLibrary {
         folderBar.addView(manageFolder, new LinearLayout.LayoutParams(dp(48), dp(48)));
         header.addView(folderBar);
 
-        LinearLayout sortBar = new LinearLayout(context);
+        sortBar = new LinearLayout(context);
         sortBar.setGravity(Gravity.CENTER_VERTICAL);
         count = label("Chargement…", MUTED, 14, false);
         sortBar.addView(count, new LinearLayout.LayoutParams(0, -2, 1));
         sortPicker = action("", this::chooseSort);
         sortBar.addView(sortPicker, new LinearLayout.LayoutParams(-2, dp(48)));
         header.addView(sortBar);
+
+        selectionBar = new LinearLayout(context);
+        selectionBar.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout selectionHeading = new LinearLayout(context);
+        selectionHeading.setGravity(Gravity.CENTER_VERTICAL);
+        selectionCount = label("", TEXT, 14, true);
+        selectionCount.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        selectionHeading.addView(selectionCount, new LinearLayout.LayoutParams(0, -2, 1));
+        Button done = action("Quitter", () -> clearSelection());
+        done.setContentDescription("Quitter la sélection");
+        selectionHeading.addView(done, new LinearLayout.LayoutParams(-2, dp(48)));
+        selectionBar.addView(selectionHeading);
+        LinearLayout selectionActions = new LinearLayout(context);
+        selectAll = action("Tout", this::toggleAll);
+        moveSelected = action("Déplacer", () -> chooseDestination(selectedEntries()));
+        deleteSelected = action("Supprimer", () -> confirmDeleteVideos(selectedEntries()));
+        for (Button button : new Button[]{selectAll, moveSelected, deleteSelected}) {
+            selectionActions.addView(button, new LinearLayout.LayoutParams(0, dp(48), 1));
+        }
+        selectionBar.addView(selectionActions);
+        header.addView(selectionBar);
         root.addView(header);
         updateFolderControls();
+        updateSelection();
 
         FrameLayout body = new FrameLayout(context);
         root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -145,9 +186,9 @@ final class DownloadLibrary {
         list.setClipToPadding(false);
         list.setAdapter(adapter);
         list.setItemsCanFocus(true);
-        list.setOnItemClickListener((parent, view, position, id) -> playVideo(adapter.getItem(position)));
+        list.setOnItemClickListener((parent, view, position, id) -> openEntry(adapter.getItem(position)));
         list.setOnItemLongClickListener((parent, view, position, id) -> {
-            videoActions(adapter.getItem(position));
+            selectEntry(adapter.getItem(position));
             return true;
         });
         body.addView(list, new FrameLayout.LayoutParams(-1, -1));
@@ -273,7 +314,7 @@ final class DownloadLibrary {
             emptyBody.setText("Réessaie pour actualiser la bibliothèque.");
             retry.setVisibility(View.VISIBLE);
             adapter.entries = Collections.emptyList();
-            adapter.notifyDataSetChanged();
+            setSelecting(false);
             return;
         }
         renderFolder();
@@ -301,7 +342,72 @@ final class DownloadLibrary {
             : "Ouvre Toutes les vidéos et touche ⋮ à côté d’une vidéo pour la déplacer.");
         retry.setVisibility(View.GONE);
         adapter.entries = entries;
+        Set<Uri> visible = new HashSet<>();
+        for (Entry entry : entries) if (!deleting.contains(entry.uri())) visible.add(entry.uri());
+        selected.retainAll(visible);
+        if (selecting && visible.isEmpty()) selecting = false;
+        updateSelection();
         adapter.notifyDataSetChanged();
+    }
+
+    boolean clearSelection() {
+        if (!selecting) return false;
+        setSelecting(false);
+        return true;
+    }
+
+    private void setSelecting(boolean enabled) {
+        selecting = enabled;
+        if (!enabled) selected.clear();
+        updateSelection();
+        adapter.notifyDataSetChanged();
+    }
+
+    private void updateSelection() {
+        int available = 0;
+        for (Entry entry : adapter.entries) if (!deleting.contains(entry.uri())) available++;
+        selectButton.setVisibility(!selecting && available > 0 ? View.VISIBLE : View.GONE);
+        folderBar.setVisibility(selecting ? View.GONE : View.VISIBLE);
+        sortBar.setVisibility(selecting ? View.GONE : View.VISIBLE);
+        selectionBar.setVisibility(selecting ? View.VISIBLE : View.GONE);
+        int size = selected.size();
+        selectionCount.setText(size == 1 ? "1 vidéo sélectionnée" : size + " vidéos sélectionnées");
+        boolean all = available > 0 && size == available;
+        selectAll.setText(all ? "Aucune" : "Tout");
+        selectAll.setContentDescription(all ? "Tout désélectionner" : "Tout sélectionner");
+        selectAll.setEnabled(available > 0);
+        for (Button button : new Button[]{moveSelected, deleteSelected}) {
+            button.setEnabled(size > 0);
+            button.setAlpha(size > 0 ? 1f : 0.45f);
+        }
+    }
+
+    private List<Entry> selectedEntries() {
+        List<Entry> entries = new ArrayList<>();
+        for (Entry entry : adapter.entries) {
+            if (selected.contains(entry.uri()) && !deleting.contains(entry.uri())) entries.add(entry);
+        }
+        return entries;
+    }
+
+    private void toggleAll() {
+        List<Entry> visible = new ArrayList<>();
+        for (Entry entry : adapter.entries) if (!deleting.contains(entry.uri())) visible.add(entry);
+        boolean all = visible.size() == selected.size();
+        selected.clear();
+        if (!all) for (Entry entry : visible) selected.add(entry.uri());
+        setSelecting(true);
+    }
+
+    private void selectEntry(Entry entry) {
+        if (deleting.contains(entry.uri())) return;
+        if (!selected.add(entry.uri())) selected.remove(entry.uri());
+        setSelecting(true);
+    }
+
+    private void openEntry(Entry entry) {
+        if (selecting) selectEntry(entry);
+        else if (!deleting.contains(entry.uri())) onPlay.accept(entry);
     }
 
     private Button action(String value, Runnable onClick) {
@@ -375,6 +481,7 @@ final class DownloadLibrary {
     }
 
     private void selectFolder(Folder folder) {
+        clearSelection();
         currentFolder = folder.id();
         folders.edit().putString("view", currentFolder).apply();
         renderFolder();
@@ -405,7 +512,7 @@ final class DownloadLibrary {
             }).setNegativeButton("Annuler", null).show();
     }
 
-    private void editFolder(Folder folder, Entry toMove) {
+    private void editFolder(Folder folder, List<Entry> toMove) {
         boolean creating = folder == null;
         EditText input = new EditText(context);
         input.setSingleLine(true);
@@ -451,97 +558,125 @@ final class DownloadLibrary {
         dialog.show();
     }
 
-    private void moveVideo(Entry entry) {
+    private void chooseDestination(List<Entry> entries) {
+        if (entries.isEmpty()) return;
         List<Folder> choices = new ArrayList<>();
         choices.add(INBOX);
         choices.addAll(customFolders());
-        String assigned = assignedFolder(entry, folders.getAll());
-        new AlertDialog.Builder(context).setTitle("Déplacer la vidéo")
-            .setSingleChoiceItems(folderLabels(choices), folderIndex(choices, assigned), (dialog, index) -> {
-                assign(entry, choices.get(index));
+        int checked = entries.size() == 1
+            ? folderIndex(choices, assignedFolder(entries.get(0), folders.getAll())) : -1;
+        String heading = entries.size() == 1 ? "Déplacer la vidéo" : "Déplacer " + entries.size() + " vidéos";
+        new AlertDialog.Builder(context).setTitle(heading)
+            .setSingleChoiceItems(folderLabels(choices), checked, (dialog, index) -> {
+                assign(entries, choices.get(index));
                 dialog.dismiss();
-            }).setNeutralButton("Nouveau dossier", (dialog, which) -> editFolder(null, entry))
+            }).setNeutralButton("Nouveau dossier", (dialog, which) -> editFolder(null, entries))
             .setNegativeButton("Annuler", null).show();
-    }
-
-    private void playVideo(Entry entry) {
-        if (!deleting.contains(entry.uri())) onPlay.accept(entry);
     }
 
     private void videoActions(Entry entry) {
         if (deleting.contains(entry.uri())) return;
         new AlertDialog.Builder(context).setTitle(entry.title())
             .setItems(new String[]{"Déplacer vers un dossier", "Supprimer la vidéo"}, (dialog, action) -> {
-                if (action == 0) moveVideo(entry);
-                else confirmDeleteVideo(entry);
+                List<Entry> entries = Collections.singletonList(entry);
+                if (action == 0) chooseDestination(entries);
+                else confirmDeleteVideos(entries);
             }).setNegativeButton("Annuler", null).show();
     }
 
-    private void confirmDeleteVideo(Entry entry) {
-        String files = entry.subtitles().isEmpty() ? "Le fichier vidéo sera supprimé définitivement."
-            : "La vidéo et ses fichiers de sous-titres seront supprimés définitivement. Les sous-titres partagés avec une autre vidéo seront conservés.";
-        new AlertDialog.Builder(context).setTitle("Supprimer « " + entry.title() + " » ?")
+    private void confirmDeleteVideos(List<Entry> entries) {
+        if (entries.isEmpty()) return;
+        String heading = entries.size() == 1 ? "Supprimer « " + entries.get(0).title() + " » ?"
+            : "Supprimer " + entries.size() + " vidéos ?";
+        boolean hasSubtitles = entries.stream().anyMatch(entry -> !entry.subtitles().isEmpty());
+        String files = entries.size() == 1 ? "Le fichier vidéo sera supprimé définitivement."
+            : "Les fichiers vidéo seront supprimés définitivement.";
+        if (hasSubtitles) files += " Les sous-titres seront supprimés s’ils ne sont utilisés par aucune autre vidéo.";
+        new AlertDialog.Builder(context).setTitle(heading)
             .setMessage(files)
-            .setPositiveButton("Supprimer", (dialog, which) -> deleteVideo(entry))
+            .setPositiveButton("Supprimer", (dialog, which) -> deleteVideos(entries))
             .setNegativeButton("Annuler", null).show();
     }
 
-    private void deleteVideo(Entry entry) {
-        if (closed || !deleting.add(entry.uri())) return;
+    private void deleteVideos(List<Entry> entries) {
+        if (closed) return;
+        List<Entry> toDelete = new ArrayList<>();
+        for (Entry entry : entries) if (deleting.add(entry.uri())) toDelete.add(entry);
+        if (toDelete.isEmpty()) return;
+        setSelecting(false);
         MEDIASTORE_WORK.execute(() -> {
-            String message = removeVideoFiles(entry);
+            Deletion result = removeVideoFiles(toDelete);
             main.post(() -> {
                 if (closed) return;
-                deleting.remove(entry.uri());
-                thumbnails.remove(entry.uri());
+                for (Entry entry : toDelete) {
+                    deleting.remove(entry.uri());
+                }
+                for (Uri uri : result.removed()) thumbnails.remove(uri);
+                if (downloads != null) {
+                    downloads.removeIf(entry -> result.removed().contains(entry.uri()));
+                    renderFolder();
+                }
                 refresh();
-                Toast.makeText(context, message, Toast.LENGTH_LONG).show();
+                Toast.makeText(context, result.message(), Toast.LENGTH_LONG).show();
             });
         });
     }
 
-    private String removeVideoFiles(Entry entry) {
+    private Deletion removeVideoFiles(List<Entry> entries) {
         var resolver = context.getContentResolver();
-        Set<Uri> sharedSubtitles = new HashSet<>();
-        boolean subtitlesFailed = false;
-        if (!entry.subtitles().isEmpty()) {
+        Set<Uri> removed = new HashSet<>();
+        Set<Uri> removedSubtitles = new HashSet<>();
+        SharedPreferences.Editor changes = folders.edit();
+        for (Entry entry : entries) {
             try {
-                for (Entry other : queryDownloads()) {
-                    if (!other.uri().equals(entry.uri())) sharedSubtitles.addAll(other.subtitles());
+                if (resolver.delete(entry.uri(), null, null) == 0) continue;
+                removed.add(entry.uri());
+                removedSubtitles.addAll(entry.subtitles());
+                changes.remove(videoKey(entry));
+            } catch (RuntimeException ignored) {
+                // Keep the file's folder assignment and continue with the remaining videos.
+            }
+        }
+        changes.apply();
+        boolean subtitlesFailed = false;
+        if (!removedSubtitles.isEmpty()) {
+            try {
+                for (Entry other : queryDownloads()) removedSubtitles.removeAll(other.subtitles());
+                for (Uri subtitle : removedSubtitles) {
+                    try {
+                        resolver.delete(subtitle, null, null);
+                    } catch (RuntimeException error) {
+                        subtitlesFailed = true;
+                    }
                 }
             } catch (RuntimeException error) {
+                // Without the remaining library, do not risk removing a shared subtitle.
                 subtitlesFailed = true;
             }
         }
-        try {
-            if (resolver.delete(entry.uri(), null, null) == 0) {
-                return "La vidéo est introuvable ou sa suppression a échoué.";
-            }
-        } catch (RuntimeException error) {
-            return "Impossible de supprimer la vidéo.";
+        if (removed.isEmpty()) {
+            return new Deletion(removed, entries.size() == 1 ? "Impossible de supprimer la vidéo."
+                : "Aucune vidéo n’a pu être supprimée.");
         }
-        folders.edit().remove(videoKey(entry)).apply();
-        if (!subtitlesFailed) {
-            for (Uri subtitle : entry.subtitles()) {
-                if (sharedSubtitles.contains(subtitle)) continue;
-                try {
-                    resolver.delete(subtitle, null, null);
-                } catch (RuntimeException error) {
-                    subtitlesFailed = true;
-                }
-            }
-        }
-        return subtitlesFailed ? "Vidéo supprimée. Certains fichiers de sous-titres ont été conservés."
-            : "Vidéo supprimée.";
+        int removedCount = removed.size();
+        String message = removedCount == 1 ? "1 vidéo supprimée." : removedCount + " vidéos supprimées.";
+        if (removedCount < entries.size()) message += " Certaines suppressions ont échoué.";
+        if (subtitlesFailed) message += " Certains fichiers de sous-titres ont été conservés.";
+        return new Deletion(removed, message);
     }
 
-    private void assign(Entry entry, Folder destination) {
+    private void assign(List<Entry> entries, Folder destination) {
         SharedPreferences.Editor change = folders.edit();
-        if (isCustom(destination)) change.putString(videoKey(entry), destination.id());
-        else change.remove(videoKey(entry));
+        for (Entry entry : entries) {
+            if (deleting.contains(entry.uri())) continue;
+            if (isCustom(destination)) change.putString(videoKey(entry), destination.id());
+            else change.remove(videoKey(entry));
+        }
         change.apply();
+        clearSelection();
         renderFolder();
-        Toast.makeText(context, "Déplacée vers « " + destination.name() + " »", Toast.LENGTH_SHORT).show();
+        String moved = entries.size() == 1 ? "Vidéo déplacée" : entries.size() + " vidéos déplacées";
+        Toast.makeText(context, moved + " vers « " + destination.name() + " »", Toast.LENGTH_SHORT).show();
     }
 
     private static String assignedFolder(Entry entry, Map<String, ?> values) {
@@ -628,6 +763,7 @@ final class DownloadLibrary {
         private final TextView title;
         private final TextView meta;
         private final Button menu;
+        private final CheckBox checkbox;
 
         Row() {
             super(context);
@@ -668,18 +804,30 @@ final class DownloadLibrary {
             copy.addView(meta);
             menu = action("⋮");
             card.addView(menu, new LayoutParams(dp(48), dp(48)));
+            checkbox = new CheckBox(context);
+            checkbox.setButtonTintList(ColorStateList.valueOf(ACCENT));
+            card.addView(checkbox, new LayoutParams(dp(48), dp(48)));
         }
 
         void bind(Entry entry) {
             title.setText(entry.title());
             meta.setText(details(entry));
-            card.setOnClickListener(view -> playVideo(entry));
+            boolean available = !deleting.contains(entry.uri());
+            card.setOnClickListener(view -> openEntry(entry));
             card.setOnLongClickListener(view -> {
-                videoActions(entry);
+                selectEntry(entry);
                 return true;
             });
+            card.setAlpha(available ? 1f : 0.5f);
+            menu.setVisibility(selecting ? View.GONE : View.VISIBLE);
+            menu.setEnabled(available);
             menu.setContentDescription("Options pour « " + entry.title() + " »");
             menu.setOnClickListener(view -> videoActions(entry));
+            checkbox.setVisibility(selecting ? View.VISIBLE : View.GONE);
+            checkbox.setEnabled(available);
+            checkbox.setChecked(selected.contains(entry.uri()));
+            checkbox.setContentDescription("Sélectionner « " + entry.title() + " »");
+            checkbox.setOnClickListener(view -> selectEntry(entry));
             Uri uri = entry.uri();
             preview.setTag(uri);
             Bitmap cached = thumbnails.get(uri);

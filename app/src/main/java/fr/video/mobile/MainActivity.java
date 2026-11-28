@@ -9,6 +9,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ViewGroup;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
@@ -51,6 +53,16 @@ public final class MainActivity extends Activity {
     private Button seasonButton;
     private boolean choosingSeason;
     private WebView browser;
+    private FrameLayout pages;
+    private TextView seasonStatus;
+    private String pendingSeasonReport = "";
+    private List<String> missingSeasonEpisodes = java.util.Collections.emptyList();
+    private boolean activityResumed;
+    private float swipeX;
+    private float swipeY;
+    private boolean swipeCandidate;
+    private boolean swipeIntercepted;
+    private Tab swipeTarget;
     private EditText address;
     private TextView status;
     private TextView libraryStatus;
@@ -99,7 +111,17 @@ public final class MainActivity extends Activity {
         title.setPadding(dp(6), 0, 0, 0);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
 
-        FrameLayout pages = new FrameLayout(this);
+        seasonStatus = label(this, "", 13, ACCENT, false);
+        seasonStatus.setPadding(dp(16), dp(5), dp(16), dp(7));
+        seasonStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        seasonStatus.setVisibility(View.GONE);
+        seasonStatus.setOnClickListener(view -> {
+            selectTab(Tab.BROWSER);
+            showSeasonReport();
+        });
+        root.addView(seasonStatus, new LinearLayout.LayoutParams(-1, -2));
+
+        pages = new FrameLayout(this);
         root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
         browserPage = new LinearLayout(this);
         browserPage.setOrientation(LinearLayout.VERTICAL);
@@ -239,6 +261,8 @@ public final class MainActivity extends Activity {
 
         libraryPage = new LinearLayout(this);
         libraryPage.setOrientation(LinearLayout.VERTICAL);
+        libraryPage.setBackgroundColor(BACKGROUND);
+        libraryPage.setClickable(true);
         libraryStatus = label(this, "", 13, ACCENT, false);
         libraryStatus.setPadding(dp(16), dp(7), dp(16), dp(7));
         libraryStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -250,6 +274,7 @@ public final class MainActivity extends Activity {
         libraryPage.addView(library.view(), new LinearLayout.LayoutParams(-1, 0, 1));
         pages.addView(libraryPage, new FrameLayout.LayoutParams(-1, -1));
         transferPanel = new TransferPanel(this, () -> selectTab(Tab.BROWSER));
+        transferPanel.view().setClickable(true);
         pages.addView(transferPanel.view(), new FrameLayout.LayoutParams(-1, -1));
 
         View divider = new View(this);
@@ -290,21 +315,83 @@ public final class MainActivity extends Activity {
 
     private void selectTab(Tab tab) {
         selectedTab = tab;
-        browserPage.setVisibility(tab == Tab.BROWSER ? View.VISIBLE : View.GONE);
         libraryPage.setVisibility(tab == Tab.LIBRARY ? View.VISIBLE : View.GONE);
         transferPanel.view().setVisibility(tab == Tab.TRANSFERS ? View.VISIBLE : View.GONE);
+        updateBrowserForTab();
         paintTab(browserTab, Tab.BROWSER);
         paintTab(libraryTab, Tab.LIBRARY);
         paintTab(transfersTab, Tab.TRANSFERS);
-        if (tab == Tab.BROWSER) {
-            browser.onResume();
-            return;
-        }
-        season.cancel();
-        hideBrowserKeyboard();
-        browser.onPause();
+        if (tab != Tab.BROWSER) hideBrowserKeyboard();
         if (tab == Tab.LIBRARY) library.refresh();
-        else transferPanel.update(DownloadService.rows());
+        else if (tab == Tab.TRANSFERS) transferPanel.update(DownloadService.rows());
+    }
+
+    private void updateBrowserForTab() {
+        boolean browsing = selectedTab == Tab.BROWSER;
+        // A live batch uses the page's own player. Keep it laid out beneath the selected tab.
+        boolean live = browsing || season.isRunning();
+        browserPage.setVisibility(live ? View.VISIBLE : View.GONE);
+        browserPage.setImportantForAccessibility(browsing ? View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        browserPage.setDescendantFocusability(browsing ? ViewGroup.FOCUS_AFTER_DESCENDANTS
+            : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        boolean showSeasonStatus = !browsing && (season.isRunning() || !pendingSeasonReport.isEmpty());
+        seasonStatus.setVisibility(showSeasonStatus ? View.VISIBLE : View.GONE);
+        if (live && activityResumed) browser.onResume();
+        else browser.onPause();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            swipeX = event.getRawX();
+            swipeY = event.getRawY();
+            swipeTarget = null;
+            swipeIntercepted = false;
+            var bounds = new android.graphics.Rect();
+            swipeCandidate = pages != null && pages.getGlobalVisibleRect(bounds)
+                && bounds.contains((int) swipeX, (int) swipeY)
+                && swipeX > bounds.left + dp(18) && swipeX < bounds.right - dp(18);
+            if (swipeCandidate && selectedTab == Tab.BROWSER && address.hasFocus()
+                    && address.getGlobalVisibleRect(bounds) && bounds.contains((int) swipeX, (int) swipeY)) {
+                swipeCandidate = false;
+            }
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            swipeCandidate = false;
+            swipeTarget = null;
+        } else if (action == MotionEvent.ACTION_MOVE && swipeCandidate && !swipeIntercepted) {
+            float horizontal = event.getRawX() - swipeX;
+            float vertical = Math.abs(event.getRawY() - swipeY);
+            float distance = Math.abs(horizontal);
+            if ((vertical > dp(18) && vertical > distance) || event.getEventTime() - event.getDownTime() > 650) {
+                swipeCandidate = false;
+            } else if (distance >= dp(58) && distance > vertical * 1.65f) {
+                int direction = horizontal < 0 ? 1 : -1;
+                int target = selectedTab.ordinal() + direction;
+                swipeCandidate = false;
+                if (target >= 0 && target < Tab.values().length
+                        && (selectedTab != Tab.BROWSER || !browser.canScrollHorizontally(direction))) {
+                    swipeTarget = Tab.values()[target];
+                    swipeIntercepted = true;
+                    MotionEvent cancel = MotionEvent.obtain(event);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    try { super.dispatchTouchEvent(cancel); }
+                    finally { cancel.recycle(); }
+                }
+            }
+        }
+        if (!swipeIntercepted) return super.dispatchTouchEvent(event);
+        if (action == MotionEvent.ACTION_UP) {
+            Tab target = swipeTarget;
+            swipeTarget = null;
+            swipeIntercepted = false;
+            if (target != null) selectTab(target);
+        } else if (action == MotionEvent.ACTION_CANCEL) {
+            swipeTarget = null;
+            swipeIntercepted = false;
+        }
+        return true;
     }
 
     private void paintTab(Button button, Tab tab) {
@@ -576,6 +663,8 @@ public final class MainActivity extends Activity {
     private void startSeason(SeasonBatch.Catalog catalog, List<SeasonBatch.Episode> chosen) {
         String series = browser.getTitle() == null ? catalog.title() : browser.getTitle();
         String userAgent = browser.getSettings().getUserAgentString();
+        pendingSeasonReport = "";
+        missingSeasonEpisodes = java.util.Collections.emptyList();
         download.setEnabled(false);
         seasonButton.setText("Arrêter la détection de la saison");
 
@@ -604,8 +693,9 @@ public final class MainActivity extends Activity {
                 rankedPlayer = "";
                 lastObserved = null;
                 discoveredTracks.clear();
-                status.setText("Garde Clideo ouvert pendant la détection · " + ordinal + " / " + total
-                    + " · " + entry.title());
+                String message = "Détection · " + ordinal + " / " + total + " · " + entry.title();
+                status.setText(message);
+                seasonStatus.setText(message);
             }
 
             @Override
@@ -675,16 +765,31 @@ public final class MainActivity extends Activity {
                 if (cancelled) summary += " · Détection arrêtée";
                 if (!failed.isEmpty()) summary += " · " + failed.size() + " non détectés";
                 status.setText(summary);
-                if (!cancelled && !failed.isEmpty() && !isDestroyed() && hasWindowFocus()) {
-                    String[] missing = failed.stream().map(SeasonBatch.Episode::title).toArray(String[]::new);
-                    new AlertDialog.Builder(MainActivity.this).setTitle(summary)
-                        .setMessage("À réessayer avec un autre lecteur :\n" + String.join("\n", missing))
-                        .setPositiveButton("Fermer", null).show();
-                } else if (queued > 0 && !cancelled && hasWindowFocus()) {
-                    askNotificationPermission();
+                if (!cancelled) {
+                    pendingSeasonReport = summary;
+                    missingSeasonEpisodes = new ArrayList<>();
+                    for (SeasonBatch.Episode entry : failed) missingSeasonEpisodes.add(entry.title());
+                    seasonStatus.setText(summary);
+                }
+                updateBrowserForTab();
+                if (!cancelled && activityResumed && hasWindowFocus() && selectedTab == Tab.BROWSER) {
+                    showSeasonReport();
+                    if (failed.isEmpty() && queued > 0) askNotificationPermission();
                 }
             }
         });
+    }
+
+    private void showSeasonReport() {
+        String report = pendingSeasonReport;
+        if (report.isEmpty()) return;
+        pendingSeasonReport = "";
+        if (!missingSeasonEpisodes.isEmpty()) {
+            new AlertDialog.Builder(this).setTitle(report)
+                .setMessage("À réessayer avec un autre lecteur :\n" + String.join("\n", missingSeasonEpisodes))
+                .setPositiveButton("Fermer", null).show();
+        }
+        missingSeasonEpisodes = java.util.Collections.emptyList();
     }
 
     private String describe(MediaTransfer.Source source) {
@@ -784,7 +889,6 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
-        season.cancel();
         DownloadService.forget(transferObserver);
         super.onStop();
     }
@@ -792,20 +896,25 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
+        updateBrowserForTab();
+        season.resume();
         if (selectedTab == Tab.LIBRARY) library.refresh();
-        else if (selectedTab == Tab.BROWSER) browser.onResume();
     }
 
     @Override
     protected void onPause() {
+        activityResumed = false;
+        season.pause();
         browser.onPause();
         super.onPause();
     }
 
     @Override
     public void onBackPressed() {
-        if (season.isRunning()) season.cancel();
-        else if (selectedTab != Tab.BROWSER) selectTab(Tab.BROWSER);
+        if (selectedTab == Tab.LIBRARY && library.clearSelection()) return;
+        if (selectedTab != Tab.BROWSER) selectTab(Tab.BROWSER);
+        else if (season.isRunning()) season.cancel();
         else if (browser.canGoBack()) browser.goBack();
         else super.onBackPressed();
     }
