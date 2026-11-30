@@ -62,12 +62,16 @@ public final class DownloadService extends Service {
     private int latestStart;
     private PowerManager.WakeLock wakeLock;
 
+    private record YouTubeJob(MediaTransfer.Source audio, long videoLength, long audioLength,
+                              boolean webm, String quality) {}
+
     private static final class Job implements MediaTransfer.Control {
         final String id = UUID.randomUUID().toString();
         final String title;
         final MediaTransfer.Source video;
         final List<MediaTransfer.Source> subtitles;
         final int requestedHeight;
+        final YouTubeJob youtube;
         final Semaphore slots;
         State state = State.WAITING;
         String stage = "Connexion…";
@@ -80,8 +84,9 @@ public final class DownloadService extends Service {
         private Thread thread;
 
         Job(String title, MediaTransfer.Source video, List<MediaTransfer.Source> subtitles,
-                Semaphore slots, int requestedHeight) {
+                Semaphore slots, int requestedHeight, YouTubeJob youtube) {
             this.requestedHeight = requestedHeight;
+            this.youtube = youtube;
             this.title = title;
             this.video = video;
             this.subtitles = subtitles;
@@ -196,6 +201,18 @@ public final class DownloadService extends Service {
 
     static void enqueue(Context context, String title, MediaTransfer.Source video,
                         List<MediaTransfer.Source> subtitles, int requestedHeight) {
+        enqueue(context, title, video, subtitles, requestedHeight, null);
+    }
+
+    static void enqueueYouTube(Context context, String title, MediaTransfer.Source video,
+                               MediaTransfer.Source audio, long videoLength, long audioLength,
+                               boolean webm, String quality) {
+        enqueue(context, title, video, java.util.Collections.emptyList(), 0,
+            new YouTubeJob(audio, videoLength, audioLength, webm, quality));
+    }
+
+    private static void enqueue(Context context, String title, MediaTransfer.Source video,
+                                List<MediaTransfer.Source> subtitles, int requestedHeight, YouTubeJob youtube) {
         Intent command = new Intent(context, DownloadService.class);
         command.putExtra("title", title);
         command.putExtra("video", pack(video));
@@ -203,6 +220,14 @@ public final class DownloadService extends Service {
         ArrayList<Bundle> tracks = new ArrayList<>();
         for (MediaTransfer.Source subtitle : subtitles) tracks.add(pack(subtitle));
         command.putParcelableArrayListExtra("tracks", tracks);
+        if (youtube != null) {
+            command.putExtra("youtube", true);
+            command.putExtra("videoLength", youtube.videoLength());
+            command.putExtra("audioLength", youtube.audioLength());
+            command.putExtra("webm", youtube.webm());
+            command.putExtra("quality", youtube.quality());
+            if (youtube.audio() != null) command.putExtra("audio", pack(youtube.audio()));
+        }
         context.startForegroundService(command);
     }
 
@@ -252,8 +277,13 @@ public final class DownloadService extends Service {
             ArrayList<Bundle> tracks = intent.getParcelableArrayListExtra("tracks");
             List<MediaTransfer.Source> subtitles = new ArrayList<>();
             for (Bundle track : tracks) subtitles.add(unpack(track));
+            Bundle audio = intent.getBundleExtra("audio");
+            YouTubeJob youtube = intent.getBooleanExtra("youtube", false)
+                ? new YouTubeJob(audio == null ? null : unpack(audio), intent.getLongExtra("videoLength", 0),
+                    intent.getLongExtra("audioLength", 0), intent.getBooleanExtra("webm", false),
+                    intent.getStringExtra("quality")) : null;
             Job job = new Job(intent.getStringExtra("title"), unpack(intent.getBundleExtra("video")), subtitles, slots,
-                intent.getIntExtra("requestedHeight", 0));
+                intent.getIntExtra("requestedHeight", 0), youtube);
             jobs.put(job.id, job);
         }
         startWaiting();
@@ -354,7 +384,8 @@ public final class DownloadService extends Service {
         String detail;
         boolean saved = false;
         try {
-            MediaTransfer.Result result = transfer.save(job.video, file -> {
+            MediaTransfer.Result result = job.youtube != null ? saveYouTube(job, base, files, transfer)
+                : transfer.save(job.video, file -> {
                 if (!file.extension().equals("ts")) {
                     stage(job, "Réception de la vidéo…");
                     return pendingFile(base, file, files);
@@ -412,6 +443,61 @@ public final class DownloadService extends Service {
             finish(job, state, state == State.CANCELLED ? "" : message);
             startWaiting();
         });
+    }
+
+    private MediaTransfer.Result saveYouTube(Job job, String base, List<Uri> files,
+                                              MediaTransfer transfer) throws IOException {
+        YouTubeJob spec = job.youtube;
+        String extension = spec.webm() ? "webm" : "mp4";
+        MediaTransfer.Result result = new MediaTransfer.Result(extension, "video/" + extension, spec.quality());
+        File video = File.createTempFile("clideo-video-", "." + extension, getCacheDir());
+        File audio = null;
+        try {
+            receiveYouTubeTrack(job, transfer, job.video, video, spec.videoLength(), "Vidéo");
+            if (spec.audio() != null) {
+                audio = File.createTempFile("clideo-audio-", "." + extension, getCacheDir());
+                receiveYouTubeTrack(job, transfer, spec.audio(), audio, spec.audioLength(), "Audio");
+                stage(job, "Assemblage de la vidéo et du son…");
+                Uri uri = createPendingFile(base, result, files);
+                try (var descriptor = getContentResolver().openFileDescriptor(uri, "rw")) {
+                    if (descriptor == null) throw new IOException("Impossible de créer le fichier vidéo.");
+                    Mp4TrackJoiner.join(video, audio, descriptor.getFileDescriptor(), job, spec.webm());
+                }
+            } else {
+                Mp4TrackJoiner.validate(video, spec.webm());
+                stage(job, "Enregistrement de la vidéo…");
+                try (var input = new java.io.FileInputStream(video);
+                     var output = pendingFile(base, result, files)) {
+                    byte[] buffer = new byte[65_536];
+                    for (int count; (count = input.read(buffer)) >= 0;) {
+                        job.checkpoint();
+                        output.write(buffer, 0, count);
+                    }
+                }
+            }
+            return result;
+        } finally {
+            video.delete();
+            if (audio != null) audio.delete();
+        }
+    }
+
+    private void receiveYouTubeTrack(Job job, MediaTransfer transfer, MediaTransfer.Source source,
+                                     File destination, long length, String label) throws IOException {
+        stage(job, "Réception · " + label);
+        long[] lastUpdate = {0};
+        try (var output = new FileOutputStream(destination)) {
+            transfer.saveCompleteTrack(source, output, message -> {
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastUpdate[0] >= 750) {
+                    lastUpdate[0] = now;
+                    stage(job, label + " · " + message);
+                }
+            }, length, job.youtube.webm());
+        }
+        if (length > 0 && destination.length() != length) {
+            throw new IOException("La piste " + label.toLowerCase(Locale.ROOT) + " est incomplète.");
+        }
     }
 
     private OutputStream pendingFile(String base, MediaTransfer.Result file, List<Uri> files) throws IOException {

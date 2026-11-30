@@ -54,6 +54,8 @@ public final class MainActivity extends Activity {
     private final Runnable transferObserver = this::showTransferProgress;
     private volatile int page;
     private final Map<String, Long> sourceTimes = new HashMap<>();
+    private final Map<URI, YouTubePage.Candidate> youtubeTracks = new LinkedHashMap<>();
+    private volatile String youtubeVideoId = "";
     private final java.util.concurrent.ExecutorService qualityWorker = Executors.newSingleThreadExecutor();
     private SeasonBatch season;
     private Button seasonButton;
@@ -205,6 +207,8 @@ public final class MainActivity extends Activity {
                 page++;
                 sources.clear();
                 sourceTimes.clear();
+                youtubeVideoId = YouTubePage.videoId(url);
+                youtubeTracks.clear();
                 if (season != null) season.cancel();
                 if (seasonButton != null) seasonButton.setVisibility(View.GONE);
                 if (!address.hasFocus()) address.setText(url);
@@ -213,6 +217,11 @@ public final class MainActivity extends Activity {
 
             @Override
             public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                String videoId = YouTubePage.videoId(url);
+                if (!videoId.equals(youtubeVideoId)) {
+                    youtubeVideoId = videoId;
+                    youtubeTracks.clear();
+                }
                 if (url != null && !address.hasFocus()
                         && BrowserAddress.isWebScheme(Uri.parse(url).getScheme())) address.setText(url);
             }
@@ -237,6 +246,20 @@ public final class MainActivity extends Activity {
                     WebResourceRequest request) {
                 if ("GET".equals(request.getMethod())) {
                     String url = request.getUrl().toString();
+                    if (YouTubePage.isMediaRequest(request.getUrl())) {
+                        String videoId = youtubeVideoId;
+                        int generation = page;
+                        YouTubeStreams.Track track = YouTubePage.parseObserved(url);
+                        if (track != null && !videoId.isEmpty()) {
+                            String referrer = header(request, "Referer");
+                            String agent = header(request, "User-Agent");
+                            runOnUiThread(() -> {
+                                if (!isDestroyed() && generation == page && videoId.equals(youtubeVideoId))
+                                    rememberYouTube(track, referrer, agent);
+                            });
+                        }
+                        return null;
+                    }
                     String kind = MediaTransfer.kind(url, null);
                     if (kind.isEmpty()) kind = MediaTransfer.kind(url, header(request, "Accept"));
                     if (kind.isEmpty() && "video".equalsIgnoreCase(header(request, "Sec-Fetch-Dest"))) kind = "video";
@@ -606,6 +629,11 @@ public final class MainActivity extends Activity {
 
     private void collectFromDocument() {
         if (season.isRunning()) return;
+        String youtubeId = YouTubePage.videoId(browser.getUrl());
+        if (!youtubeId.isEmpty()) {
+            collectYouTube(youtubeId);
+            return;
+        }
         int currentPage = page;
         download.setEnabled(false);
         browser.evaluateJavascript(WebMediaScan.SCRIPT, value -> {
@@ -667,6 +695,102 @@ public final class MainActivity extends Activity {
             chooseMedia(mediaTitle(browser.getTitle(), episode), candidates, resolutions, currentPage,
                 players, guidance);
         });
+    }
+
+    private void rememberYouTube(YouTubeStreams.Track track, String referrer, String agent) {
+        youtubeTracks.remove(track.uri());
+        if (youtubeTracks.size() >= 80) {
+            youtubeTracks.remove(youtubeTracks.keySet().iterator().next());
+        }
+        youtubeTracks.put(track.uri(), YouTubePage.candidate(track,
+            referrer.isEmpty() ? "https://www.youtube.com/" : referrer,
+            agent.isEmpty() ? browser.getSettings().getUserAgentString() : agent));
+    }
+
+    private void collectYouTube(String videoId) {
+        int generation = page;
+        String address = browser.getUrl();
+        download.setEnabled(false);
+        status.setText("Recherche des pistes YouTube…");
+        browser.evaluateJavascript(YouTubePage.PLAYER_SCRIPT, response -> {
+            if (isDestroyed()) return;
+            download.setEnabled(!season.isRunning());
+            if (generation != page || !videoId.equals(YouTubePage.videoId(browser.getUrl()))
+                    || !hasWindowFocus()) return;
+            List<YouTubePage.Candidate> candidates = new ArrayList<>();
+            try {
+                JSONArray data = new JSONArray(response);
+                if (data.optBoolean(1)) {
+                    status.setText("Cette vidéo YouTube est protégée.");
+                    return;
+                }
+                if (data.optBoolean(3)) {
+                    status.setText("Attends la fin de la publicité et réessaie.");
+                    return;
+                }
+                if (videoId.equals(data.optString(0))) {
+                    JSONArray tracks = data.getJSONArray(2);
+                    String agent = browser.getSettings().getUserAgentString();
+                    String referrer = Uri.parse(address).getScheme() + "://" + Uri.parse(address).getAuthority() + "/";
+                    for (int i = 0; i < tracks.length(); i++) {
+                        JSONArray item = tracks.getJSONArray(i);
+                        try {
+                            var track = YouTubeStreams.parse(URI.create(item.getString(0)),
+                                item.optString(1), item.optInt(2), item.optLong(3), videoId);
+                            if (track != null) candidates.add(YouTubePage.candidate(track, referrer, agent));
+                        } catch (IllegalArgumentException ignored) { }
+                    }
+                }
+            } catch (org.json.JSONException ignored) {
+                // The player may only expose the media through the browser's requests.
+            }
+            if (videoId.equals(youtubeVideoId)) {
+                var observed = new ArrayList<>(youtubeTracks.values());
+                java.util.Collections.reverse(observed);
+                if (candidates.isEmpty()) {
+                    var latestVideo = observed.stream().filter(item -> !item.track().audio()).findFirst().orElse(null);
+                    if (latestVideo != null) {
+                        for (var item : observed) {
+                            if (item == latestVideo || YouTubePage.samePlayback(latestVideo, item)) {
+                                candidates.add(item);
+                            }
+                        }
+                    }
+                } else {
+                    var exposed = new ArrayList<>(candidates);
+                    for (var item : observed) {
+                        if (exposed.stream().anyMatch(format -> YouTubePage.samePlayback(format, item)))
+                            candidates.add(item);
+                    }
+                }
+            }
+            List<YouTubePage.Option> choices = YouTubePage.options(candidates);
+            if (choices.isEmpty()) {
+                status.setText("Aucune piste YouTube complète détectée. Lance la vidéo, puis réessaie.");
+                return;
+            }
+            String title = mediaTitle(browser.getTitle(), "");
+            String[] labels = choices.stream().map(YouTubePage.Option::label).toArray(String[]::new);
+            new AlertDialog.Builder(this).setTitle(title)
+                .setItems(labels, (dialog, index) -> enqueueYouTube(title, choices.get(index)))
+                .setNegativeButton("Annuler", null).show();
+            status.setText("Choisis la résolution de la vidéo YouTube.");
+        });
+    }
+
+    private void enqueueYouTube(String title, YouTubePage.Option option) {
+        var video = option.video();
+        var audio = option.audio();
+        try {
+            DownloadService.enqueueYouTube(this, title, video.source(),
+                audio == null ? null : audio.source(), video.track().length(),
+                audio == null ? 0 : audio.track().length(), video.track().webm(), option.label());
+            status.setText("Téléchargement YouTube ajouté.");
+        } catch (RuntimeException e) {
+            status.setText("Impossible de démarrer le téléchargement.");
+            return;
+        }
+        askNotificationPermission();
     }
 
     private record PlayerPage(String url, String referrer) {}

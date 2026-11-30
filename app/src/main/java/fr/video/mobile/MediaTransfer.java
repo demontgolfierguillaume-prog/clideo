@@ -201,6 +201,30 @@ final class MediaTransfer {
         return save(source, destination, progress, 0, null);
     }
 
+    void saveCompleteTrack(Source source, OutputStream output, Consumer<String> progress,
+                           long declaredLength, boolean webm) throws IOException {
+        long connectedAtPause = control.pauses();
+        HttpURLConnection connection = connect(source, source.uri());
+        try (var input = new BufferedInputStream(connection.getInputStream())) {
+            long expected = connection.getContentLengthLong();
+            if (connection.getHeaderField("Content-Range") != null || expected <= 0 && declaredLength <= 0
+                    || expected > 0 && declaredLength > 0 && expected != declaredLength) {
+                throw new IOException("Le lecteur ne fournit pas la piste complète.");
+            }
+            input.mark(8);
+            byte[] magic = readUpTo(input, 8);
+            input.reset();
+            boolean valid = webm ? magic.length >= 4 && magic[0] == 0x1a && magic[1] == 0x45
+                    && magic[2] == (byte) 0xdf && magic[3] == (byte) 0xa3
+                : magic.length == 8 && magic[4] == 'f' && magic[5] == 't'
+                    && magic[6] == 'y' && magic[7] == 'p';
+            if (!valid) throw new IOException("La piste reçue n’est pas une vidéo ou un audio pris en charge.");
+            copyDirect(source, connection, input, output, progress, connectedAtPause);
+        } finally {
+            connection.disconnect();
+        }
+    }
+
     Result save(Source source, Destination destination, Consumer<String> progress,
                 int requestedHeight, File cacheDirectory) throws IOException {
         long connectedAtPause = control.pauses();

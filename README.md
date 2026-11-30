@@ -21,6 +21,8 @@ Dans **Téléchargements**, touche **+ Dossier** pour créer un dossier, puis ut
 
 Les sous-titres incrustés restent dans l’image. Les fichiers VTT et SRT détectés peuvent être enregistrés à côté de la vidéo. Sur différents sites, Clideo peut détecter les MP4 et WebM directs ainsi que les flux HLS à la demande en MPEG-TS ou MP4 fragmenté avec une initialisation unique. La vidéo doit être accessible en HTTPS. Les flux protégés, DASH, le direct et le HLS à pistes séparées ne sont pas pris en charge.
 
+Sur une page vidéo YouTube, lance la lecture, attends la fin de la publicité si nécessaire, puis touche **Télécharger la vidéo**. L’intégration est expérimentale : elle utilise les pistes complètes non protégées déjà exposées par le lecteur. Elle combine les pistes compatibles en MP4 ou WebM. Les flux SABR et les sous-titres YouTube ne sont pas pris en charge.
+
 ## Compilation
 
 Android 10 ou plus récent est requis pour utiliser l’application. Pour compiler, installe le JDK 17, le SDK Android 35 et les Build Tools 35.0.0. Ouvre le projet dans Android Studio ou exécute `gradlew.bat assembleDebug` sur Windows et `./gradlew assembleDebug` sur macOS ou Linux.
