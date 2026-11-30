@@ -238,7 +238,8 @@ public final class MainActivity extends Activity {
                 if ("GET".equals(request.getMethod())) {
                     String url = request.getUrl().toString();
                     String kind = MediaTransfer.kind(url, null);
-                    if (kind.isEmpty() && "video".equals(header(request, "Sec-Fetch-Dest"))) kind = "video";
+                    if (kind.isEmpty()) kind = MediaTransfer.kind(url, header(request, "Accept"));
+                    if (kind.isEmpty() && "video".equalsIgnoreCase(header(request, "Sec-Fetch-Dest"))) kind = "video";
                     if (!kind.isEmpty()) {
                         String referer = header(request, "Referer");
                         String origin = header(request, "Origin");
@@ -255,8 +256,14 @@ public final class MainActivity extends Activity {
                 return null;
             }
         });
-        browser.setDownloadListener((url, userAgent, disposition, mime, size) ->
-            remember(url, MediaTransfer.kind(url, mime), "", userAgent, System.currentTimeMillis()));
+        browser.setDownloadListener((url, userAgent, disposition, mime, size) -> {
+            String kind = MediaTransfer.kind(url, mime);
+            if (kind.isEmpty()) {
+                String filename = android.webkit.URLUtil.guessFileName(url, disposition, mime);
+                kind = MediaTransfer.kind(filename.replace(" ", "%20"), null);
+            }
+            remember(url, kind, "", userAgent, System.currentTimeMillis());
+        });
         browserPage.addView(browser, new LinearLayout.LayoutParams(-1, 0, 1));
 
         LinearLayout actions = new LinearLayout(this);
@@ -601,33 +608,7 @@ public final class MainActivity extends Activity {
         if (season.isRunning()) return;
         int currentPage = page;
         download.setEnabled(false);
-        String script = """
-            (() => {
-              const found = [];
-              const frame = document.getElementById('playerDF');
-              function scan(win) {
-                try {
-                  const doc = win.document;
-                  for (const video of doc.querySelectorAll('video')) {
-                    const url = video.currentSrc || video.src;
-                    if (url && url.startsWith('https:'))
-                      found.push([url, video.videoHeight, doc.URL]);
-                    for (const track of video.querySelectorAll('track[src]'))
-                      if (track.src.startsWith('https:'))
-                        found.push([track.src, 0, doc.URL, new URL(track.src).pathname.toLowerCase().endsWith('.srt') ? '' : 'text/vtt']);
-                  }
-                  for (let i = 0; i < win.frames.length && found.length < 100; i++) scan(win.frames[i]);
-                } catch (_) {}
-              }
-              scan(window);
-              const label = document.getElementById('ctEpisodeActuel');
-              const option = document.querySelector('#selectEpisodes option:checked');
-              const timing = frame && performance.getEntriesByName(frame.src).pop();
-              return [found, label?.textContent.trim() || option?.text.trim() || '',
-                frame?.src || '', timing ? Math.floor(performance.timeOrigin + timing.startTime) : 0];
-            })()
-            """;
-        browser.evaluateJavascript(script, value -> {
+        browser.evaluateJavascript(WebMediaScan.SCRIPT, value -> {
             if (currentPage != page || isDestroyed()) {
                 if (!isDestroyed()) download.setEnabled(!season.isRunning());
                 return;
@@ -636,11 +617,24 @@ public final class MainActivity extends Activity {
             String episode = "";
             String player = "";
             long loadStart = 0;
+            List<PlayerPage> players = new ArrayList<>();
+            boolean protectedVideo = false;
+            boolean dash = false;
             try {
                 JSONArray response = new JSONArray(value);
                 episode = SeasonBatch.supports(browser.getUrl()) ? response.optString(1) : "";
                 player = SeasonBatch.supports(browser.getUrl()) ? response.optString(2) : "";
                 loadStart = response.optLong(3);
+                protectedVideo = response.optBoolean(5);
+                dash = response.optBoolean(6);
+                JSONArray frames = response.optJSONArray(4);
+                if (!player.isEmpty()) players.add(new PlayerPage(player, browser.getUrl()));
+                if (frames != null && players.isEmpty()) {
+                    for (int i = 0; i < frames.length() && players.size() < 4; i++) {
+                        JSONArray item = frames.getJSONArray(i);
+                        players.add(new PlayerPage(item.getString(0), item.getString(1)));
+                    }
+                }
                 JSONArray found = response.getJSONArray(0);
                 for (int i = 0; i < found.length(); i++) {
                     JSONArray item = found.getJSONArray(i);
@@ -648,8 +642,11 @@ public final class MainActivity extends Activity {
                     String kind = MediaTransfer.kind(url, item.optString(3));
                     int height = item.optInt(1);
                     if (height > 0) resolutions.put(url, height + "p");
-                    remember(url, kind.isEmpty() ? "video" : kind, item.optString(2), null,
-                        System.currentTimeMillis());
+                    if (kind.isEmpty() && item.optBoolean(4)) kind = "video";
+                    if (!kind.isEmpty() && (!sources.containsKey(url)
+                            || "video".equals(sources.get(url).kind()) && !"video".equals(kind))) {
+                        remember(url, kind, item.optString(2), null, System.currentTimeMillis());
+                    }
                 }
             } catch (org.json.JSONException ignored) {
                 // Embedded players from another origin are detected through their requests.
@@ -660,28 +657,38 @@ public final class MainActivity extends Activity {
                 if (player.isEmpty() || resolutions.containsKey(source.uri().toString())
                         || observed >= loadStart && matchesPlayer(source, player)) candidates.add(source);
             }
-            chooseMedia(mediaTitle(browser.getTitle(), episode), candidates, resolutions, currentPage, player);
+            String pageUrl = browser.getUrl();
+            if (player.isEmpty() && pageUrl != null && !protectedVideo) {
+                players.add(new PlayerPage(pageUrl, pageUrl));
+            }
+            String guidance = protectedVideo ? "Ce lecteur utilise une protection DRM."
+                : dash ? "Ce lecteur utilise un flux DASH. Essaie un autre lecteur."
+                : "Aucune vidéo compatible détectée. Lance la lecture quelques secondes, puis réessaie.";
+            chooseMedia(mediaTitle(browser.getTitle(), episode), candidates, resolutions, currentPage,
+                players, guidance);
         });
     }
 
+    private record PlayerPage(String url, String referrer) {}
+
     private void chooseMedia(String title, List<MediaTransfer.Source> candidates,
-                             Map<String, String> resolutions, int currentPage, String player) {
+                             Map<String, String> resolutions, int currentPage,
+                             List<PlayerPage> players, String guidance) {
         List<MediaTransfer.Source> videos = new ArrayList<>();
         List<MediaTransfer.Source> subtitles = new ArrayList<>();
         for (MediaTransfer.Source source : candidates)
             (isSubtitle(source.kind()) ? subtitles : videos).add(source);
-        if (videos.isEmpty() && player.isEmpty()) {
-            download.setEnabled(true);
-            status.setText("Lance la lecture ou essaie un autre lecteur.");
-            return;
-        }
-        status.setText("Recherche des qualités disponibles…");
-        String pageUrl = browser.getUrl();
+        status.setText("Recherche des vidéos et des résolutions…");
         String userAgent = browser.getSettings().getUserAgentString();
         qualityWorker.execute(() -> {
             if (videos.isEmpty()) {
-                for (MediaTransfer.Source source : discoverPlayer(player, pageUrl, userAgent)) {
-                    (isSubtitle(source.kind()) ? subtitles : videos).add(source);
+                long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(6);
+                for (PlayerPage embed : players) {
+                    if (Thread.currentThread().isInterrupted() || System.nanoTime() >= deadline) break;
+                    for (MediaTransfer.Source source : discoverPlayer(embed.url(), embed.referrer(), userAgent)) {
+                        (isSubtitle(source.kind()) ? subtitles : videos).add(source);
+                    }
+                    if (!videos.isEmpty()) break;
                 }
             }
             var choices = rank(videos, resolutions);
@@ -690,7 +697,7 @@ public final class MainActivity extends Activity {
                 download.setEnabled(!season.isRunning());
                 if (currentPage != page || season.isRunning() || isFinishing() || !hasWindowFocus()) return;
                 if (choices.isEmpty()) {
-                    status.setText("Aucune vidéo compatible détectée. Lance la lecture ou essaie un autre lecteur.");
+                    status.setText(guidance);
                     return;
                 }
                 status.setText("Choisis la résolution à télécharger.");

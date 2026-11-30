@@ -19,7 +19,7 @@ Dans le lecteur, touche **Plein écran** pour passer en paysage. Tape deux fois 
 
 Dans **Téléchargements**, touche **+ Dossier** pour créer un dossier, puis utilise le menu **⋮** d’une vidéo pour la déplacer. Les dossiers servent à ranger les vidéos dans Clideo.
 
-Les sous-titres incrustés restent dans l’image. Les fichiers VTT et SRT détectés peuvent être enregistrés à côté de la vidéo. L’application prend en charge les MP4 et WebM directs ainsi que les flux HLS à la demande contenant des segments MPEG-TS compatibles.
+Les sous-titres incrustés restent dans l’image. Les fichiers VTT et SRT détectés peuvent être enregistrés à côté de la vidéo. Sur différents sites, Clideo peut détecter les MP4 et WebM directs ainsi que les flux HLS à la demande en MPEG-TS ou MP4 fragmenté avec une initialisation unique. La vidéo doit être accessible en HTTPS. Les flux protégés, DASH, le direct et le HLS à pistes séparées ne sont pas pris en charge.
 
 ## Compilation
 
