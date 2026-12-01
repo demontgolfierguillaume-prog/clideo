@@ -1,6 +1,12 @@
 plugins {
     id 'com.android.application' version '8.9.2'
 }
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.media3:media3-exoplayer:1.6.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.6.1'
+    implementation 'androidx.media3:media3-ui:1.6.1'
+}
 android {
     namespace 'fr.video.mobile'
     compileSdk 35
@@ -11,6 +17,15 @@ android {
         targetSdk 35
         versionCode 12
         versionName '1.8.0'
+        manifestPlaceholders = [clideoLabel: 'Clideo']
+    }
+
+    buildTypes {
+        preview {
+            initWith debug
+            applicationIdSuffix '.preview'
+            manifestPlaceholders = [clideoLabel: 'Clideo Test']
+        }
     }
 
     compileOptions {

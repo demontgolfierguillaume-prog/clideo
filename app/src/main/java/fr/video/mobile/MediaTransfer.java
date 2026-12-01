@@ -28,13 +28,18 @@ import java.util.regex.Pattern;
 final class MediaTransfer {
     private static final int PARALLEL_SEGMENTS = 5;
     private static final int MAX_MP4_METADATA_BYTES = 2 * 1024 * 1024;
-    private static final Pattern MAP_URI = Pattern.compile("#EXT-X-MAP:URI=\"([^\"]+)\"");
+    private static final Pattern BYTE_RANGE = Pattern.compile("([0-9]+)(?:@([0-9]+))?");
+    private static final Pattern MAP_ATTRIBUTES = Pattern.compile("(?:^|,)([A-Z-]+)=\"([^\"]*)\"");
     record Source(URI uri, String referrer, String userAgent, String kind) {}
     record Manifest(URI uri, List<String> lines) {}
-    record Variant(URI uri, int height, long bandwidth) {}
+    record Variant(URI uri, int height, long bandwidth, String audioGroup) {}
     record PlaylistInfo(List<Variant> variants, boolean unsupported) {}
     record Result(String extension, String mime, String quality) {}
-    private record SegmentPlan(URI initialization, List<URI> segments) {}
+    record ByteRange(long start, long end) {
+        long length() { return end - start + 1; }
+    }
+    record Part(URI uri, ByteRange range) {}
+    record SegmentPlan(Part initialization, List<Part> segments) {}
 
     interface Destination {
         OutputStream open(Result result) throws IOException;
@@ -69,6 +74,7 @@ final class MediaTransfer {
     static String kind(String address, String mime) {
         String type = mime == null ? "" : mime.toLowerCase(Locale.ROOT);
         if (type.contains("mpegurl")) return "m3u8";
+        if (type.startsWith("application/dash+xml")) return "mpd";
         if (type.startsWith("video/mp4")) return "mp4";
         if (type.startsWith("video/webm")) return "webm";
         if (type.startsWith("text/vtt")) return "vtt";
@@ -82,7 +88,7 @@ final class MediaTransfer {
         String path = uri.getPath();
         if (path == null) return "";
         path = path.toLowerCase(Locale.ROOT);
-        for (String extension : java.util.Arrays.asList("mp4", "webm", "m3u8", "vtt", "srt")) {
+        for (String extension : java.util.Arrays.asList("mp4", "webm", "m3u8", "mpd", "vtt", "srt")) {
             if (path.endsWith("." + extension)) return extension;
         }
         String query = uri.getRawQuery();
@@ -99,6 +105,8 @@ final class MediaTransfer {
                             return "mp4";
                         case "webm", "video/webm":
                             return "webm";
+                        case "mpd", "dash", "application/dash+xml":
+                            return "mpd";
                         default:
                             break;
                     }
@@ -159,6 +167,11 @@ final class MediaTransfer {
 
     private HttpURLConnection openConnection(Source source, URI uri, long deadline,
                                              long offset, String validator) throws IOException {
+        return openConnection(source, uri, deadline, offset, validator, null);
+    }
+
+    private HttpURLConnection openConnection(Source source, URI uri, long deadline,
+                                             long offset, String validator, ByteRange range) throws IOException {
         for (int redirects = 0; redirects < 8; redirects++) {
             control.checkCancelled();
             if (!https(uri)) throw new IOException("Adresse HTTPS non valide.");
@@ -168,7 +181,9 @@ final class MediaTransfer {
             connection.setReadTimeout(deadline == 0 ? 30_000 : probeTimeout(deadline));
             connection.setRequestProperty("User-Agent", source.userAgent());
             if (deadline == 0) connection.setRequestProperty("Accept-Encoding", "identity");
-            if (offset > 0) {
+            if (range != null) {
+                connection.setRequestProperty("Range", "bytes=" + range.start() + "-" + range.end());
+            } else if (offset > 0) {
                 connection.setRequestProperty("Range", "bytes=" + offset + "-");
                 if (validator != null) connection.setRequestProperty("If-Range", validator);
             }
@@ -179,7 +194,12 @@ final class MediaTransfer {
             if (cookie != null && !cookie.isEmpty()) connection.setRequestProperty("Cookie", cookie);
             try {
                 int status = connection.getResponseCode();
-                if (status == (offset > 0 ? 206 : 200)) return connection;
+                if (status == (offset > 0 || range != null ? 206 : 200)) {
+                    if (range != null && !validRange(connection.getHeaderField("Content-Range"), range)) {
+                        throw new IOException("Le serveur n’a pas renvoyé la plage demandée.");
+                    }
+                    return connection;
+                }
                 if (status >= 300 && status < 400) {
                     String location = connection.getHeaderField("Location");
                     if (location != null) {
@@ -195,6 +215,19 @@ final class MediaTransfer {
             }
         }
         throw new IOException("Trop de redirections.");
+    }
+
+    static boolean validRange(String header, ByteRange range) {
+        if (header == null) return false;
+        var parsed = Pattern.compile("bytes ([0-9]+)-([0-9]+)/(\\*|[0-9]+)").matcher(header);
+        if (!parsed.matches()) return false;
+        try {
+            return Long.parseLong(parsed.group(1)) == range.start()
+                && Long.parseLong(parsed.group(2)) == range.end()
+                && ("*".equals(parsed.group(3)) || Long.parseLong(parsed.group(3)) > range.end());
+        } catch (NumberFormatException invalid) {
+            return false;
+        }
     }
 
     Result save(Source source, Destination destination, Consumer<String> progress) throws IOException {
@@ -262,6 +295,12 @@ final class MediaTransfer {
                 case "srt" -> new Result("srt", "application/x-subrip", "");
                 default -> throw new IOException("Format de vidéo non reconnu.");
             };
+            if (("mp4".equals(format) && !(magic.length == 8 && magic[4] == 'f' && magic[5] == 't'
+                    && magic[6] == 'y' && magic[7] == 'p'))
+                || ("webm".equals(format) && !(magic.length >= 4 && magic[0] == 0x1a && magic[1] == 0x45
+                    && magic[2] == (byte) 0xdf && magic[3] == (byte) 0xa3))) {
+                throw new IOException("Le serveur a renvoyé un fragment ou un fichier non reconnu.");
+            }
             try (OutputStream output = destination.open(result)) {
                 copyDirect(source, connection, input, output, progress, connectedAtPause);
             }
@@ -363,7 +402,7 @@ final class MediaTransfer {
                 if (count < 0) {
                     Manifest manifest = decodeManifest(connection, output.toByteArray());
                     List<Variant> variants = variants(manifest);
-                    boolean unsupported = hasExternalTracks(manifest.lines()) || hasSessionKey(manifest.lines());
+                    boolean unsupported = hasExternalVideo(manifest.lines()) || hasSessionKey(manifest.lines());
                     if (!unsupported && variants.isEmpty()) {
                         try { planSegments(manifest); }
                         catch (IOException | IllegalArgumentException e) { unsupported = true; }
@@ -378,49 +417,115 @@ final class MediaTransfer {
         }
     }
 
-    private static boolean hasExternalTracks(List<String> lines) {
+    private static boolean hasExternalVideo(List<String> lines) {
         return lines.stream().anyMatch(line -> line.startsWith("#EXT-X-MEDIA:")
-            && line.contains("URI=")
-            && (line.contains("TYPE=AUDIO") || line.contains("TYPE=SUBTITLES") || line.contains("TYPE=VIDEO")));
+            && line.contains("URI=") && line.contains("TYPE=VIDEO"));
     }
 
     private static boolean hasSessionKey(List<String> lines) {
         return lines.stream().anyMatch(line -> line.startsWith("#EXT-X-SESSION-KEY:"));
     }
 
-    private static SegmentPlan planSegments(Manifest manifest) throws IOException {
-        List<URI> segments = new ArrayList<>();
-        URI initialization = null;
+    static SegmentPlan planSegments(Manifest manifest) throws IOException {
+        List<Part> segments = new ArrayList<>();
+        Part initialization = null;
+        String pendingRange = null;
         boolean discontinuous = false;
         for (String line : manifest.lines()) {
             if (line.startsWith("#EXT-X-KEY:") && !line.equals("#EXT-X-KEY:METHOD=NONE")) {
                 throw new IOException("Ce flux HLS est chiffré.");
             }
             if (line.startsWith("#EXT-X-BYTERANGE:")) {
-                throw new IOException("Ce flux HLS utilise des plages de données non prises en charge.");
+                if (pendingRange != null) throw new IOException("Deux plages pour le même segment HLS.");
+                pendingRange = line.substring("#EXT-X-BYTERANGE:".length());
             }
-            if (line.equals("#EXT-X-DISCONTINUITY") || line.equals("#EXT-X-GAP")
-                    || line.equals("#EXT-X-I-FRAMES-ONLY")) discontinuous = true;
+            if (line.equals("#EXT-X-GAP") || line.equals("#EXT-X-I-FRAMES-ONLY")) {
+                throw new IOException("La liste HLS ne contient pas une vidéo continue.");
+            }
+            if (line.equals("#EXT-X-DISCONTINUITY")) discontinuous = true;
             if (line.startsWith("#EXT-X-MAP:")) {
-                var map = MAP_URI.matcher(line);
-                if (initialization != null || !segments.isEmpty() || !map.matches()) {
+                if (initialization != null || !segments.isEmpty()) {
                     throw new IOException("Ce flux MP4 fragmenté utilise une initialisation non prise en charge.");
                 }
-                initialization = manifest.uri().resolve(map.group(1));
-                if (!https(initialization)) throw new IOException("Initialisation MP4 sans adresse HTTPS valide.");
+                String address = null;
+                String mapRange = null;
+                var attributes = MAP_ATTRIBUTES.matcher(line.substring("#EXT-X-MAP:".length()));
+                while (attributes.find()) {
+                    if ("URI".equals(attributes.group(1))) address = attributes.group(2);
+                    if ("BYTERANGE".equals(attributes.group(1))) mapRange = attributes.group(2);
+                }
+                if (address == null || address.isEmpty()) throw new IOException("Initialisation MP4 sans adresse.");
+                URI uri = manifest.uri().resolve(address);
+                if (!https(uri)) throw new IOException("Initialisation MP4 sans adresse HTTPS valide.");
+                initialization = new Part(uri, mapRange == null ? null : byteRange(mapRange, uri, null));
             } else if (!line.startsWith("#")) {
                 URI segment = manifest.uri().resolve(line);
                 if (!https(segment)) throw new IOException("Segment HLS sans adresse HTTPS valide.");
-                segments.add(segment);
+                Part previous = segments.isEmpty() ? null : segments.get(segments.size() - 1);
+                segments.add(new Part(segment, pendingRange == null ? null : byteRange(pendingRange, segment, previous)));
+                pendingRange = null;
             }
         }
-        if (segments.isEmpty() || !manifest.lines().contains("#EXT-X-ENDLIST")) {
+        if (segments.isEmpty() || pendingRange != null
+                || !manifest.lines().contains("#EXT-X-ENDLIST")) {
             throw new IOException("Ce flux est en direct ou ne fournit pas de segments.");
         }
         if (initialization != null && discontinuous) {
             throw new IOException("Ce flux MP4 fragmenté comporte une rupture dans la vidéo.");
         }
         return new SegmentPlan(initialization, segments);
+    }
+
+    private static ByteRange byteRange(String text, URI uri, Part previous) throws IOException {
+        var range = BYTE_RANGE.matcher(text);
+        if (!range.matches()) throw new IOException("Plage HLS mal formée.");
+        try {
+            long length = Long.parseLong(range.group(1));
+            if (length <= 0) throw new IOException("Plage HLS vide.");
+            long start;
+            if (range.group(2) != null) {
+                start = Long.parseLong(range.group(2));
+            } else {
+                if (previous == null || previous.range() == null || !uri.equals(previous.uri())) {
+                    throw new IOException("Début de la plage HLS inconnu.");
+                }
+                start = Math.addExact(previous.range().end(), 1);
+            }
+            return new ByteRange(start, Math.addExact(start, length - 1));
+        } catch (ArithmeticException | NumberFormatException invalid) {
+            throw new IOException("Plage HLS invalide.", invalid);
+        }
+    }
+
+    private static String hlsAttribute(String attributes, String name) {
+        var matcher = Pattern.compile("(?:^|,)([A-Z0-9-]+)=(?:\"([^\"]*)\"|([^,]*))").matcher(attributes);
+        while (matcher.find()) {
+            if (name.equals(matcher.group(1))) return matcher.group(2) != null ? matcher.group(2) : matcher.group(3);
+        }
+        return "";
+    }
+
+    static URI audioFor(Manifest manifest, String group) throws IOException {
+        if (group.isEmpty()) return null;
+        URI selected = null;
+        int priority = -1;
+        for (String line : manifest.lines()) {
+            if (!line.startsWith("#EXT-X-MEDIA:")) continue;
+            String attrs = line.substring("#EXT-X-MEDIA:".length());
+            if (!"AUDIO".equals(hlsAttribute(attrs, "TYPE"))
+                || !group.equals(hlsAttribute(attrs, "GROUP-ID"))) continue;
+            String address = hlsAttribute(attrs, "URI");
+            URI candidate = address.isEmpty() ? null : manifest.uri().resolve(address);
+            if (candidate != null && !https(candidate)) continue;
+            int current = "YES".equals(hlsAttribute(attrs, "DEFAULT")) ? 2
+                : "YES".equals(hlsAttribute(attrs, "AUTOSELECT")) ? 1 : 0;
+            if (current > priority) {
+                selected = candidate;
+                priority = current;
+            }
+        }
+        if (priority < 0) throw new IOException("Aucune piste audio HLS disponible.");
+        return selected;
     }
 
     private static List<Variant> variants(Manifest manifest) {
@@ -433,7 +538,8 @@ final class MediaTransfer {
                 var bandwidth = java.util.regex.Pattern.compile("[,:]BANDWIDTH=(\\d+)").matcher(line);
                 variants.add(new Variant(manifest.uri().resolve(lines.get(i + 1)),
                     height.find() ? Integer.parseInt(height.group(1)) : 0,
-                    bandwidth.find() ? Long.parseLong(bandwidth.group(1)) : 0));
+                    bandwidth.find() ? Long.parseLong(bandwidth.group(1)) : 0,
+                    hlsAttribute(line.substring("#EXT-X-STREAM-INF:".length()), "AUDIO")));
             }
         }
         return variants;
@@ -442,11 +548,12 @@ final class MediaTransfer {
     private Result saveHls(Source source, Manifest manifest, Destination destination,
             Consumer<String> progress, int requestedHeight, File cacheDirectory) throws IOException {
         if (hasSessionKey(manifest.lines())) throw new IOException("Ce flux HLS est chiffré.");
-        if (hasExternalTracks(manifest.lines())) {
-            throw new IOException("Ce flux HLS sépare l’audio ou les sous-titres. Choisis un autre lecteur.");
+        if (hasExternalVideo(manifest.lines())) {
+            throw new IOException("Les variantes vidéo externes de cette liste HLS ne sont pas prises en charge.");
         }
         List<Variant> variants = variants(manifest);
         String quality = "";
+        URI audio = null;
         if (!variants.isEmpty()) {
             Variant selected = variants.stream()
                 .filter(variant -> https(variant.uri()))
@@ -456,41 +563,82 @@ final class MediaTransfer {
                     ? "La résolution " + requestedHeight + "p n’est plus disponible."
                     : "Aucune variante HTTPS disponible."));
             if (selected.height() > 0) quality = selected.height() + "p";
+            audio = audioFor(manifest, selected.audioGroup());
             manifest = fetchManifest(source, selected.uri());
             if (hasSessionKey(manifest.lines())) throw new IOException("Ce flux HLS est chiffré.");
-            if (hasExternalTracks(manifest.lines())) {
-                throw new IOException("Ce flux HLS sépare l’audio ou les sous-titres.");
-            }
         } else if (requestedHeight > 0) {
             throw new IOException("La résolution sélectionnée ne peut plus être vérifiée.");
         }
 
         SegmentPlan plan = planSegments(manifest);
-        List<URI> segments = plan.segments();
         boolean fragmentedMp4 = plan.initialization() != null;
         Result result = fragmentedMp4 ? new Result("mp4", "video/mp4", quality)
             : new Result("ts", "video/mp2t", quality);
+        if (audio != null) {
+            Manifest audioManifest = fetchManifest(source, audio);
+            if (hasSessionKey(audioManifest.lines())) throw new IOException("La piste audio HLS est chiffrée.");
+            SegmentPlan audioPlan = planSegments(audioManifest);
+            if (!fragmentedMp4 || audioPlan.initialization() == null || cacheDirectory == null) {
+                throw new IOException("Les pistes HLS séparées doivent être en MP4 fragmenté.");
+            }
+            saveSeparateTracks(source, plan, audioPlan, destination, result, progress, cacheDirectory);
+            return result;
+        }
         try (OutputStream output = destination.open(result)) {
-            if (fragmentedMp4) {
-                control.checkpoint();
-                downloadPart(source, plan.initialization(), output, PartKind.MP4_INIT);
-            }
-            PartKind partKind = fragmentedMp4 ? PartKind.MP4_FRAGMENT : PartKind.MPEG_TS;
-            progress.accept("Segments 0 / " + segments.size());
-            if (cacheDirectory != null && segments.size() > 1) {
-                saveSegmentsInParallel(source, segments, output, progress, cacheDirectory, partKind);
-            } else {
-                for (int i = 0; i < segments.size(); i++) {
-                    control.checkpoint();
-                    downloadPart(source, segments.get(i), output, partKind);
-                    progress.accept("Segments " + (i + 1) + " / " + segments.size());
-                }
-            }
+            writePlan(source, plan, output, progress, cacheDirectory);
         }
         return result;
     }
 
-    private void saveSegmentsInParallel(Source source, List<URI> segments, OutputStream output,
+    private void saveSeparateTracks(Source source, SegmentPlan video, SegmentPlan audio,
+                                    Destination destination, Result result, Consumer<String> progress,
+                                    File directory) throws IOException {
+        List<File> files = new ArrayList<>();
+        try {
+            for (String prefix : new String[] { "video-", "audio-", "muxed-" }) {
+                files.add(File.createTempFile(prefix, ".mp4", directory));
+            }
+            try (var output = new FileOutputStream(files.get(0))) {
+                writePlan(source, video, output, state -> progress.accept("Vidéo · " + state), directory);
+            }
+            try (var output = new FileOutputStream(files.get(1))) {
+                writePlan(source, audio, output, state -> progress.accept("Audio · " + state), directory);
+            }
+            progress.accept("Assemblage du MP4…");
+            try (var descriptor = android.os.ParcelFileDescriptor.open(files.get(2),
+                    android.os.ParcelFileDescriptor.MODE_READ_WRITE)) {
+                Mp4TrackJoiner.join(files.get(0), files.get(1), descriptor.getFileDescriptor(), control);
+            }
+            try (var input = new FileInputStream(files.get(2)); var output = destination.open(result)) {
+                copySegment(input, output);
+            }
+        } finally {
+            for (File file : files) file.delete();
+        }
+    }
+
+    private void writePlan(Source source, SegmentPlan plan, OutputStream output, Consumer<String> progress,
+                           File cacheDirectory) throws IOException {
+        boolean fragmented = plan.initialization() != null;
+        if (fragmented) {
+            control.checkpoint();
+            downloadPart(source, plan.initialization(), output, PartKind.MP4_INIT);
+        }
+        List<Part> segments = plan.segments();
+        PartKind kind = fragmented ? PartKind.MP4_FRAGMENT : PartKind.MPEG_TS;
+        progress.accept("Segments 0 / " + segments.size());
+        if (cacheDirectory != null && segments.size() > 1) {
+            saveSegmentsInParallel(source, segments, output, progress, cacheDirectory, kind);
+            return;
+        }
+        for (int i = 0; i < segments.size(); i++) {
+            control.checkpoint();
+            downloadPart(source, segments.get(i), output, kind);
+            progress.accept("Segments " + (i + 1) + " / " + segments.size());
+        }
+    }
+
+    private void saveSegmentsInParallel(Source source, List<Part> segments, OutputStream output,
                                         Consumer<String> progress, File directory, PartKind partKind) throws IOException {
         var workers = Executors.newFixedThreadPool(PARALLEL_SEGMENTS);
         try {
@@ -503,7 +651,7 @@ final class MediaTransfer {
                 try {
                     for (int i = start; i < end; i++) {
                         SegmentPart part = new SegmentPart(File.createTempFile("clideo-segment-", ".part", directory));
-                        URI segment = segments.get(i);
+                        Part segment = segments.get(i);
                         parts.add(part);
                         pending.add(workers.submit(() -> {
                             try (OutputStream partOutput = part.open()) {
@@ -546,8 +694,8 @@ final class MediaTransfer {
 
     private enum PartKind { MPEG_TS, MP4_INIT, MP4_FRAGMENT }
 
-    private void downloadPart(Source source, URI uri, OutputStream output, PartKind kind) throws IOException {
-        HttpURLConnection connection = openConnection(source, uri, 0, 0, null);
+    private void downloadPart(Source source, Part part, OutputStream output, PartKind kind) throws IOException {
+        HttpURLConnection connection = openConnection(source, part.uri(), 0, 0, null, part.range());
         try (InputStream input = new BufferedInputStream(connection.getInputStream())) {
             long received;
             if (kind == PartKind.MPEG_TS) {
@@ -558,7 +706,7 @@ final class MediaTransfer {
             } else {
                 received = copyMp4Part(new DataInputStream(input), output, kind);
             }
-            long expected = connection.getContentLengthLong();
+            long expected = part.range() == null ? connection.getContentLengthLong() : part.range().length();
             if (expected > 0 && received != expected) {
                 throw new IOException("Un segment est incomplet.");
             }

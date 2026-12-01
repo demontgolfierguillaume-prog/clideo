@@ -46,6 +46,17 @@ final class BrowserAddress {
         }
     }
 
+    static String sharedAddress(CharSequence text) {
+        int limit = Math.min(text.length(), 8192);
+        var urls = java.util.regex.Pattern.compile("(?i)https?://[^\\s<>\"]{1,4096}")
+            .matcher(text.subSequence(0, limit));
+        while (urls.find()) {
+            String address = explicitAddress(urls.group());
+            if (address != null) return address;
+        }
+        return null;
+    }
+
     private static String normalize(String value, boolean inferHost) {
         URI uri = URI.create(value);
         String authority = uri.getRawAuthority();

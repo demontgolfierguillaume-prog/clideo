@@ -79,6 +79,7 @@ public final class PlaybackActivity extends Activity {
     private Uri uri;
     private ArrayList<Uri> subtitleFiles;
     private VideoView video;
+    private OnlinePlayback streaming;
     private MediaPlayer player;
     private View controlsOverlay;
     private Button play;
@@ -111,6 +112,7 @@ public final class PlaybackActivity extends Activity {
     private boolean completedPlayback;
     private boolean waitingForReplay;
     private boolean playWhenReady = true;
+    private boolean online;
     private boolean externalSubtitleAdded;
     private byte[] subtitleData;
 
@@ -122,11 +124,21 @@ public final class PlaybackActivity extends Activity {
         activity.startActivity(intent);
     }
 
+    static void openStream(Activity activity, MediaTransfer.Source source, String title) {
+        Intent intent = new Intent(activity, PlaybackActivity.class);
+        intent.setData(Uri.parse(source.uri().toString())).putExtra(Intent.EXTRA_TITLE, title)
+            .putExtra("stream", true).putExtra("streamKind", source.kind())
+            .putExtra("streamReferrer", source.referrer()).putExtra("streamAgent", source.userAgent());
+        activity.startActivity(intent);
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         uri = getIntent().getData();
-        if (uri == null || !"content".equals(uri.getScheme())) {
+        online = getIntent().getBooleanExtra("stream", false);
+        if (uri == null || (online ? !"https".equals(uri.getScheme())
+                || BrowserAddress.explicitAddress(uri.toString()) == null : !"content".equals(uri.getScheme()))) {
             finish();
             return;
         }
@@ -139,7 +151,7 @@ public final class PlaybackActivity extends Activity {
             savedHistoryPosition = state.getInt("historyPosition");
             completedPlayback = state.getBoolean("completedPlayback");
             waitingForReplay = state.getBoolean("waitingForReplay");
-        } else {
+        } else if (!online) {
             WatchHistory.State history = WatchHistory.read(this, uri);
             position = history.positionMs();
             savedHistoryPosition = position;
@@ -168,8 +180,28 @@ public final class PlaybackActivity extends Activity {
         screen.setBackgroundColor(Color.BLACK);
         setContentView(screen);
 
-        video = new VideoView(this);
-        screen.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        if (online) {
+            streaming = new OnlinePlayback(this, new OnlinePlayback.Events() {
+                public void ready() { onStreamReady(); }
+                public void buffering() {
+                    message.setText("Mise en mémoire tampon…");
+                    message.setVisibility(View.VISIBLE);
+                    setControlsVisible(true);
+                }
+                public void ended() { onPlaybackComplete(); }
+                public void error() { showPlaybackError(); }
+                public void playingChanged() {
+                    if (prepared) {
+                        updateTimeline();
+                        scheduleHideControls();
+                    }
+                }
+            });
+            screen.addView(streaming.view, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        } else {
+            video = new VideoView(this);
+            screen.addView(video, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        }
         View touchArea = new View(this);
         touchArea.setContentDescription("Afficher ou masquer les commandes de lecture");
         touchArea.setOnClickListener(view -> setControlsVisible(!controlsVisible || !prepared));
@@ -227,6 +259,7 @@ public final class PlaybackActivity extends Activity {
         fullscreenButton = button(fullscreen ? "Réduire" : "Plein écran", PANEL, TEXT);
         fullscreenButton.setOnClickListener(view -> toggleFullscreen());
         header.addView(fullscreenButton);
+        if (video != null) {
         video.setOnPreparedListener(player -> {
             this.player = player;
             player.setOnSeekCompleteListener(seekingPlayer -> {
@@ -248,17 +281,7 @@ public final class PlaybackActivity extends Activity {
             updateTimeline();
             scheduleHideControls();
         });
-        video.setOnCompletionListener(player -> {
-            playWhenReady = false;
-            pendingSeek = -1;
-            historySeekPending = false;
-            completedPlayback = true;
-            waitingForReplay = true;
-            savedHistoryPosition = 0;
-            WatchHistory.complete(this, uri, video.getDuration());
-            updateTimeline();
-            setControlsVisible(true);
-        });
+        video.setOnCompletionListener(player -> onPlaybackComplete());
         video.setOnErrorListener((player, what, extra) -> {
             showPlaybackError();
             return true;
@@ -269,6 +292,7 @@ public final class PlaybackActivity extends Activity {
             }
             return false;
         });
+        }
 
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
@@ -283,6 +307,7 @@ public final class PlaybackActivity extends Activity {
         timeline = new SeekBar(this);
         timeline.setContentDescription("Position de lecture");
         timeline.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        if (online) timeline.setSecondaryProgressTintList(ColorStateList.valueOf(MUTED));
         timeline.setThumbTintList(ColorStateList.valueOf(ACCENT));
         timeline.setEnabled(false);
         controls.addView(timeline, new LinearLayout.LayoutParams(-1, dp(44)));
@@ -336,15 +361,14 @@ public final class PlaybackActivity extends Activity {
         play.setEnabled(false);
         play.setOnClickListener(view -> {
             if (!prepared) return;
-            playWhenReady = !video.isPlaying();
+            playWhenReady = online ? !playWhenReady : !video.isPlaying();
             if (playWhenReady) {
-                if (completedPlayback || (video.getDuration() > 0
-                        && video.getCurrentPosition() >= video.getDuration())) {
+                if (completedPlayback || (mediaDuration() > 0 && mediaPosition() >= mediaDuration())) {
                     seekTo(0);
                 }
                 startVideo();
             } else {
-                video.pause();
+                pauseVideo();
                 saveHistory();
             }
             updateTimeline();
@@ -358,9 +382,14 @@ public final class PlaybackActivity extends Activity {
         forward.setEnabled(false);
         forward.setOnClickListener(view -> skip(SKIP_MILLIS));
         playbackActions.addView(forward);
-        fallback = button("Ouvrir dans un autre lecteur", BACKGROUND, TEXT);
+        fallback = button(online ? "Réessayer" : "Ouvrir dans un autre lecteur", BACKGROUND, TEXT);
         fallback.setVisibility(View.GONE);
-        fallback.setOnClickListener(view -> openExternal());
+        fallback.setOnClickListener(view -> {
+            if (online) {
+                playWhenReady = true;
+                loadVideo();
+            } else openExternal();
+        });
         LinearLayout.LayoutParams fallbackParams = new LinearLayout.LayoutParams(-1, -2);
         fallbackParams.topMargin = dp(8);
         controls.addView(fallback, fallbackParams);
@@ -372,6 +401,43 @@ public final class PlaybackActivity extends Activity {
         FrameLayout.LayoutParams feedbackParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL);
         feedbackParams.setMargins(dp(24), 0, dp(24), 0);
         screen.addView(skipFeedback, feedbackParams);
+    }
+
+    private void onStreamReady() {
+        boolean first = !prepared;
+        prepared = true;
+        timeline.setMax(Math.max(1, mediaDuration()));
+        boolean seekable = mediaDuration() > 0 && streaming.canSeek();
+        timeline.setEnabled(seekable);
+        rewind.setEnabled(seekable);
+        forward.setEnabled(seekable);
+        play.setEnabled(true);
+        speedButton.setEnabled(true);
+        message.setVisibility(View.GONE);
+        if (first && playWhenReady && resumed) startVideo();
+        updateTimeline();
+        scheduleHideControls();
+    }
+
+    private void onPlaybackComplete() {
+        playWhenReady = false;
+        pendingSeek = -1;
+        historySeekPending = false;
+        completedPlayback = true;
+        waitingForReplay = true;
+        savedHistoryPosition = 0;
+        if (!online) WatchHistory.complete(this, uri, mediaDuration());
+        updateTimeline();
+        setControlsVisible(true);
+    }
+
+    private int mediaPosition() { return online ? streaming.position() : video.getCurrentPosition(); }
+    private int mediaDuration() { return online ? streaming.duration() : video.getDuration(); }
+    private boolean isPlaying() { return online ? streaming.isPlaying() : video.isPlaying(); }
+
+    private void pauseVideo() {
+        if (online) streaming.pause();
+        else video.pause();
     }
 
     private void toggleFullscreen() {
@@ -437,29 +503,30 @@ public final class PlaybackActivity extends Activity {
     private void scheduleHideControls() {
         clock.removeCallbacks(hideControls);
         AccessibilityManager accessibility = getSystemService(AccessibilityManager.class);
-        if (controlsVisible && resumed && prepared && video.isPlaying() && !seeking
+        if (controlsVisible && resumed && prepared && isPlaying() && !seeking
                 && (accessibility == null || !accessibility.isTouchExplorationEnabled())) {
             clock.postDelayed(hideControls, 3200);
         }
     }
 
     private void seekTo(int target) {
-        pendingSeek = Math.max(0, Math.min(target, video.getDuration()));
+        pendingSeek = Math.max(0, Math.min(target, mediaDuration()));
         pendingSeekTime = SystemClock.uptimeMillis();
         historySeekPending = true;
-        if (pendingSeek < video.getDuration()) completedPlayback = false;
-        video.seekTo(pendingSeek);
+        if (pendingSeek < mediaDuration()) completedPlayback = false;
+        if (online) streaming.seekTo(pendingSeek);
+        else video.seekTo(pendingSeek);
         updateTimeline();
     }
 
     private int playbackPosition() {
         if (pendingSeek >= 0 && SystemClock.uptimeMillis() - pendingSeekTime < 500) return pendingSeek;
-        return video.getCurrentPosition();
+        return mediaPosition();
     }
 
     private boolean nearRequestedSeek() {
         return pendingSeek >= 0
-            && Math.abs((long) video.getCurrentPosition() - pendingSeek) <= SEEK_TOLERANCE_MILLIS;
+            && Math.abs((long) mediaPosition() - pendingSeek) <= SEEK_TOLERANCE_MILLIS;
     }
 
     private int historyPosition() {
@@ -471,19 +538,20 @@ public final class PlaybackActivity extends Activity {
                 historySeekPending = false;
             }
         }
-        return historySeekPending ? pendingSeek : video.getCurrentPosition();
+        return historySeekPending ? pendingSeek : mediaPosition();
     }
 
     private void saveHistoryPeriodically() {
+        if (online) return;
         long now = SystemClock.uptimeMillis();
         if (now - lastHistoryCheck < HISTORY_INTERVAL_MILLIS) return;
         lastHistoryCheck = now;
-        if (prepared && !seeking && video.isPlaying()) saveHistory();
+        if (prepared && !seeking && isPlaying()) saveHistory();
     }
 
     private void saveHistory() {
-        if (!prepared || completedPlayback) return;
-        int length = video.getDuration();
+        if (online || !prepared || completedPlayback) return;
+        int length = mediaDuration();
         int current = historyPosition();
         if (length <= 0 || current >= length || current == savedHistoryPosition
                 || (waitingForReplay && current < MIN_REPLAY_MILLIS)) return;
@@ -523,7 +591,7 @@ public final class PlaybackActivity extends Activity {
             .setTitle("Vitesse de lecture")
             .setSingleChoiceItems(SPEED_LABELS, speedIndex, (picker, index) -> {
                 speedIndex = index;
-                if (prepared && video.isPlaying() && appliedSpeedIndex != speedIndex) applySpeed();
+                if (prepared && appliedSpeedIndex != speedIndex && (online || isPlaying())) applySpeed();
                 speedButton.setText(SPEED_LABELS[speedIndex]);
                 picker.dismiss();
             })
@@ -534,11 +602,17 @@ public final class PlaybackActivity extends Activity {
     }
 
     private void startVideo() {
-        video.start();
+        if (online) streaming.play();
+        else video.start();
         if (appliedSpeedIndex != speedIndex) applySpeed();
     }
 
     private void applySpeed() {
+        if (online) {
+            streaming.speed(SPEEDS[speedIndex]);
+            appliedSpeedIndex = speedIndex;
+            return;
+        }
         if (player == null) return;
         try {
             PlaybackParams params = player.getPlaybackParams();
@@ -553,13 +627,16 @@ public final class PlaybackActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        if (video == null) return;
+        if (video != null || streaming != null) loadVideo();
+    }
+
+    private void loadVideo() {
         prepared = false;
         pendingSeek = -1;
         historySeekPending = false;
         externalSubtitleAdded = false;
         subtitleData = null;
-        message.setText("Ouverture de la vidéo…");
+        message.setText(online ? "Mise en mémoire tampon…" : "Ouverture de la vidéo…");
         message.setVisibility(View.VISIBLE);
         fallback.setVisibility(View.GONE);
         play.setEnabled(false);
@@ -570,7 +647,13 @@ public final class PlaybackActivity extends Activity {
         setControlsVisible(true);
         int openGeneration = ++generation;
         try {
-            video.setVideoURI(uri);
+            if (online) {
+                appliedSpeedIndex = 1;
+                Intent intent = getIntent();
+                streaming.load(uri, intent.getStringExtra("streamKind"), intent.getStringExtra("streamAgent"),
+                    intent.getStringExtra("streamReferrer"), position);
+                if (playWhenReady && resumed) startVideo();
+            } else video.setVideoURI(uri);
         } catch (SecurityException | IllegalArgumentException error) {
             showPlaybackError();
             return;
@@ -586,7 +669,7 @@ public final class PlaybackActivity extends Activity {
         resumed = true;
         lastHistoryCheck = SystemClock.uptimeMillis();
         if (prepared && playWhenReady) startVideo();
-        if (video != null) clock.post(tick);
+        if (video != null || streaming != null) clock.post(tick);
         scheduleHideControls();
     }
 
@@ -598,8 +681,8 @@ public final class PlaybackActivity extends Activity {
         if (prepared) {
             position = historyPosition();
             saveHistory();
-            video.pause();
         }
+        if (prepared || online && streaming != null) pauseVideo();
         super.onPause();
     }
 
@@ -610,6 +693,7 @@ public final class PlaybackActivity extends Activity {
         player = null;
         subtitleData = null;
         if (video != null) video.stopPlayback();
+        if (streaming != null) streaming.release();
         super.onStop();
     }
 
@@ -639,11 +723,13 @@ public final class PlaybackActivity extends Activity {
             timeline.setProgress(current);
             elapsed.setText(formatTime(current));
         }
-        duration.setText(formatTime(video.getDuration()));
-        play.setText(video.isPlaying() ? "Pause" : "Lire");
+        if (online) timeline.setSecondaryProgress(streaming.buffered());
+        duration.setText(formatTime(mediaDuration()));
+        play.setText((online ? playWhenReady && !completedPlayback : isPlaying()) ? "Pause" : "Lire");
     }
 
     private void showPlaybackError() {
+        if (online && prepared) position = historyPosition();
         prepared = false;
         player = null;
         playWhenReady = false;
@@ -652,7 +738,8 @@ public final class PlaybackActivity extends Activity {
         rewind.setEnabled(false);
         forward.setEnabled(false);
         speedButton.setEnabled(false);
-        message.setText("Cette vidéo ne peut pas être lue dans Clideo.");
+        message.setText(online ? "Ce flux ne peut pas être lu. Réessaie ou choisis une autre source."
+            : "Cette vidéo ne peut pas être lue dans Clideo.");
         message.setVisibility(View.VISIBLE);
         fallback.setVisibility(View.VISIBLE);
         setControlsVisible(true);

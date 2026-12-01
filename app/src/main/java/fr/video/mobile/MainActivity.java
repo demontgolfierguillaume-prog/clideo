@@ -33,6 +33,8 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -53,6 +55,8 @@ public final class MainActivity extends Activity {
     private final Map<String, MediaTransfer.Source> sources = new LinkedHashMap<>();
     private final Runnable transferObserver = this::showTransferProgress;
     private volatile int page;
+    private boolean dashObserved;
+    private int observedMessages;
     private final Map<String, Long> sourceTimes = new HashMap<>();
     private final Map<URI, YouTubePage.Candidate> youtubeTracks = new LinkedHashMap<>();
     private volatile String youtubeVideoId = "";
@@ -78,6 +82,12 @@ public final class MainActivity extends Activity {
     private TextView status;
     private TextView libraryStatus;
     private Button download;
+    private Button watchOnline;
+    private boolean mutedForPlayback;
+    private WebAdFilter adFilter;
+    private Button adToggle;
+    private volatile boolean adsBlocked = true;
+    private final java.util.concurrent.ExecutorService adWorker = Executors.newSingleThreadExecutor();
     private Button browserTab;
     private Button libraryTab;
     private Button transfersTab;
@@ -93,6 +103,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        adFilter = new WebAdFilter(this);
+        adWorker.execute(adFilter::loadAndRefresh);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BACKGROUND);
@@ -121,6 +133,10 @@ public final class MainActivity extends Activity {
         title.setAccessibilityHeading(true);
         title.setPadding(dp(6), 0, 0, 0);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        adToggle = button(this, "Bloqueur de pubs");
+        paintButton(adToggle, PANEL, ACCENT);
+        adToggle.setOnClickListener(view -> chooseAdProtection());
+        header.addView(adToggle, new LinearLayout.LayoutParams(-2, dp(40)));
 
         seasonStatus = label(this, "", 13, ACCENT, false);
         seasonStatus.setPadding(dp(16), dp(5), dp(16), dp(7));
@@ -186,6 +202,14 @@ public final class MainActivity extends Activity {
         open.setOnClickListener(view -> navigate());
         controls.addView(open, new LinearLayout.LayoutParams(dp(70), dp(48)));
 
+        Button streaming = button(this, "Trouver un film ou une série");
+        paintButton(streaming, PANEL, ACCENT);
+        streaming.setOnClickListener(view ->
+            startActivity(new Intent(this, StreamingSearchActivity.class)));
+        LinearLayout.LayoutParams streamingParams = new LinearLayout.LayoutParams(-1, dp(44));
+        streamingParams.setMargins(dp(12), 0, dp(12), dp(10));
+        browserPage.addView(streaming, streamingParams);
+
         browser = new WebView(this);
         browser.getSettings().setJavaScriptEnabled(true);
         browser.getSettings().setDomStorageEnabled(true);
@@ -195,16 +219,21 @@ public final class MainActivity extends Activity {
         browser.getSettings().setAllowFileAccess(false);
         browser.getSettings().setAllowContentAccess(false);
         browser.setWebChromeClient(new WebChromeClient());
+        installMediaObserver();
         CookieManager.getInstance().setAcceptThirdPartyCookies(browser, true);
         browser.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return !BrowserAddress.isWebScheme(request.getUrl().getScheme());
+                return !BrowserAddress.isWebScheme(request.getUrl().getScheme())
+                    || (adsBlocked && adFilter.blocks(request.getUrl()));
             }
 
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 page++;
+                adPageChanged(url);
+                dashObserved = false;
+                observedMessages = 0;
                 sources.clear();
                 sourceTimes.clear();
                 youtubeVideoId = YouTubePage.videoId(url);
@@ -244,6 +273,9 @@ public final class MainActivity extends Activity {
             @Override
             public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view,
                     WebResourceRequest request) {
+                if (adsBlocked && !request.isForMainFrame() && adFilter.blocks(request.getUrl())) {
+                    return WebAdFilter.emptyResponse();
+                }
                 if ("GET".equals(request.getMethod())) {
                     String url = request.getUrl().toString();
                     if (YouTubePage.isMediaRequest(request.getUrl())) {
@@ -307,10 +339,18 @@ public final class MainActivity extends Activity {
         transfersButton.setVisibility(View.GONE);
         transfersButton.setOnClickListener(view -> showTransfers());
         actions.addView(transfersButton, new LinearLayout.LayoutParams(-1, dp(40)));
+        LinearLayout mediaActions = new LinearLayout(this);
+        actions.addView(mediaActions, new LinearLayout.LayoutParams(-1, dp(49)));
+        watchOnline = button(this, "Visionner la vidéo");
+        paintButton(watchOnline, PANEL, ACCENT);
+        watchOnline.setOnClickListener(view -> collectFromDocument(true));
+        mediaActions.addView(watchOnline, new LinearLayout.LayoutParams(0, -1, 1));
         download = button(this, "Télécharger la vidéo");
         paintButton(download, ACCENT, ACCENT_TEXT);
-        download.setOnClickListener(view -> collectFromDocument());
-        actions.addView(download, new LinearLayout.LayoutParams(-1, dp(49)));
+        download.setOnClickListener(view -> collectFromDocument(false));
+        LinearLayout.LayoutParams mediaButton = new LinearLayout.LayoutParams(0, -1, 1);
+        mediaButton.setMarginStart(dp(8));
+        mediaActions.addView(download, mediaButton);
         season = new SeasonBatch(browser, () -> page);
         seasonButton = button(this, "Télécharger des épisodes");
         paintButton(seasonButton, PANEL, ACCENT);
@@ -385,6 +425,7 @@ public final class MainActivity extends Activity {
     }
 
     private void updatePageVisibility() {
+        adToggle.setVisibility(selectedTab == Tab.BROWSER ? View.VISIBLE : View.GONE);
         libraryPage.setVisibility(selectedTab == Tab.LIBRARY ? View.VISIBLE : View.GONE);
         transferPanel.view().setVisibility(selectedTab == Tab.TRANSFERS ? View.VISIBLE : View.GONE);
         updateBrowserForTab();
@@ -568,8 +609,12 @@ public final class MainActivity extends Activity {
     }
 
     private static String intentAddress(Intent intent) {
-        if (!Intent.ACTION_VIEW.equals(intent.getAction()) || intent.getData() == null) return null;
-        return BrowserAddress.explicitAddress(intent.getDataString());
+        if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
+            return BrowserAddress.explicitAddress(intent.getDataString());
+        }
+        if (!Intent.ACTION_SEND.equals(intent.getAction())) return null;
+        CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        return shared == null ? null : BrowserAddress.sharedAddress(shared);
     }
 
     private static String header(WebResourceRequest request, String name) {
@@ -594,6 +639,69 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void adPageChanged(String address) {
+        String host = address == null ? "" : WebAdFilter.normalize(Uri.parse(address).getHost());
+        adsBlocked = host.isEmpty() || !getPreferences(MODE_PRIVATE).getBoolean("allowAds:" + host, false);
+        browser.getSettings().setSupportMultipleWindows(adsBlocked);
+        paintButton(adToggle, PANEL, adsBlocked ? ACCENT : MUTED);
+    }
+
+    private void chooseAdProtection() {
+        if (season.isRunning()) return;
+        String current = browser.getUrl();
+        String host = current == null ? "" : WebAdFilter.normalize(Uri.parse(current).getHost());
+        if (host.isEmpty()) return;
+        boolean enabled = adsBlocked;
+        new AlertDialog.Builder(this).setTitle("Bloqueur de pubs")
+            .setMessage((enabled ? "Actif" : "Désactivé") + " sur " + host
+                + ". Une modification recharge la page.")
+            .setNegativeButton("Annuler", null)
+            .setPositiveButton(enabled ? "Désactiver ici" : "Réactiver ici", (dialog, choice) -> {
+                if (!current.equals(browser.getUrl())) return;
+                getPreferences(MODE_PRIVATE).edit().putBoolean("allowAds:" + host, enabled).apply();
+                adPageChanged(current);
+                browser.reload();
+            }).show();
+    }
+
+    private void installMediaObserver() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+                || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return;
+        try (var script = getAssets().open("media-observer.js")) {
+            var bytes = new java.io.ByteArrayOutputStream();
+            byte[] chunk = new byte[4096];
+            for (int count; (count = script.read(chunk)) != -1;) bytes.write(chunk, 0, count);
+            Set<String> origins = java.util.Collections.singleton("*");
+            WebViewCompat.addWebMessageListener(browser, "clideoMediaObserver", origins,
+                (view, message, origin, isMainFrame, reply) -> {
+                    if (isDestroyed() || observedMessages >= 240
+                        || !"https".equals(origin.getScheme()) || origin.getHost() == null) return;
+                    observedMessages++;
+                    try {
+                        String data = message.getData();
+                        if (data == null || data.length() > 8400) return;
+                        JSONArray notice = new JSONArray(data);
+                        String url = notice.getString(0);
+                        String mime = notice.getString(1);
+                        String kind = MediaTransfer.kind(url, mime);
+                        String referrer = origin + "/";
+                        if (isMainFrame && browser.getUrl() != null
+                                && origin.equals(Uri.parse(browser.getUrl()).buildUpon()
+                                    .path(null).query(null).fragment(null).build())) {
+                            referrer = browser.getUrl();
+                        }
+                        remember(url, kind, referrer, null, System.currentTimeMillis());
+                    } catch (org.json.JSONException | IllegalArgumentException | IllegalStateException ignored) {
+                        // Page messages are untrusted hints and never initiate a download.
+                    }
+                });
+            WebViewCompat.addDocumentStartJavaScript(browser,
+                new String(bytes.toByteArray(), java.nio.charset.StandardCharsets.UTF_8), origins);
+        } catch (java.io.IOException | RuntimeException ignored) {
+            // Existing request and document detection works without the observer.
+        }
+    }
+
     private void remember(String address, String kind, String referrer, String userAgent, long captured) {
         if (isDestroyed() || kind.isEmpty()) return;
         URI uri;
@@ -603,6 +711,10 @@ public final class MainActivity extends Activity {
             return;
         }
         if (!MediaTransfer.https(uri)) return;
+        if ("mpd".equals(kind)) {
+            dashObserved = true;
+            return;
+        }
         String pageUrl = browser.getUrl();
         if (referrer.isEmpty() && pageUrl != null) {
             URI top = URI.create(pageUrl);
@@ -627,18 +739,24 @@ public final class MainActivity extends Activity {
         return "vtt".equals(kind) || "srt".equals(kind);
     }
 
-    private void collectFromDocument() {
-        if (season.isRunning()) return;
+    private void setMediaActionsEnabled(boolean enabled) {
+        download.setEnabled(enabled);
+        watchOnline.setEnabled(enabled);
+    }
+
+    private void collectFromDocument(boolean online) {
+        if (season.isRunning() || !download.isEnabled()) return;
         String youtubeId = YouTubePage.videoId(browser.getUrl());
         if (!youtubeId.isEmpty()) {
-            collectYouTube(youtubeId);
+            if (online) status.setText("Visionne cette vidéo dans le lecteur YouTube de la page.");
+            else collectYouTube(youtubeId);
             return;
         }
         int currentPage = page;
-        download.setEnabled(false);
+        setMediaActionsEnabled(false);
         browser.evaluateJavascript(WebMediaScan.SCRIPT, value -> {
             if (currentPage != page || isDestroyed()) {
-                if (!isDestroyed()) download.setEnabled(!season.isRunning());
+                if (!isDestroyed()) setMediaActionsEnabled(!season.isRunning());
                 return;
             }
             Map<String, String> resolutions = new LinkedHashMap<>();
@@ -647,14 +765,14 @@ public final class MainActivity extends Activity {
             long loadStart = 0;
             List<PlayerPage> players = new ArrayList<>();
             boolean protectedVideo = false;
-            boolean dash = false;
+            boolean dash = dashObserved;
             try {
                 JSONArray response = new JSONArray(value);
                 episode = SeasonBatch.supports(browser.getUrl()) ? response.optString(1) : "";
                 player = SeasonBatch.supports(browser.getUrl()) ? response.optString(2) : "";
                 loadStart = response.optLong(3);
                 protectedVideo = response.optBoolean(5);
-                dash = response.optBoolean(6);
+                dash = dash || response.optBoolean(6);
                 JSONArray frames = response.optJSONArray(4);
                 if (!player.isEmpty()) players.add(new PlayerPage(player, browser.getUrl()));
                 if (frames != null && players.isEmpty()) {
@@ -679,6 +797,11 @@ public final class MainActivity extends Activity {
             } catch (org.json.JSONException ignored) {
                 // Embedded players from another origin are detected through their requests.
             }
+            if (online && protectedVideo) {
+                setMediaActionsEnabled(true);
+                status.setText("Ce lecteur utilise une protection DRM.");
+                return;
+            }
             List<MediaTransfer.Source> candidates = new ArrayList<>();
             for (MediaTransfer.Source source : sources.values()) {
                 long observed = sourceTimes.getOrDefault(source.uri().toString(), 0L);
@@ -690,10 +813,10 @@ public final class MainActivity extends Activity {
                 players.add(new PlayerPage(pageUrl, pageUrl));
             }
             String guidance = protectedVideo ? "Ce lecteur utilise une protection DRM."
-                : dash ? "Ce lecteur utilise un flux DASH. Essaie un autre lecteur."
+                : dash ? "Flux DASH détecté. Son téléchargement n’est pas encore pris en charge."
                 : "Aucune vidéo compatible détectée. Lance la lecture quelques secondes, puis réessaie.";
             chooseMedia(mediaTitle(browser.getTitle(), episode), candidates, resolutions, currentPage,
-                players, guidance);
+                players, guidance, online);
         });
     }
 
@@ -710,11 +833,11 @@ public final class MainActivity extends Activity {
     private void collectYouTube(String videoId) {
         int generation = page;
         String address = browser.getUrl();
-        download.setEnabled(false);
+        setMediaActionsEnabled(false);
         status.setText("Recherche des pistes YouTube…");
         browser.evaluateJavascript(YouTubePage.PLAYER_SCRIPT, response -> {
             if (isDestroyed()) return;
-            download.setEnabled(!season.isRunning());
+            setMediaActionsEnabled(!season.isRunning());
             if (generation != page || !videoId.equals(YouTubePage.videoId(browser.getUrl()))
                     || !hasWindowFocus()) return;
             List<YouTubePage.Candidate> candidates = new ArrayList<>();
@@ -797,7 +920,7 @@ public final class MainActivity extends Activity {
 
     private void chooseMedia(String title, List<MediaTransfer.Source> candidates,
                              Map<String, String> resolutions, int currentPage,
-                             List<PlayerPage> players, String guidance) {
+                             List<PlayerPage> players, String guidance, boolean online) {
         List<MediaTransfer.Source> videos = new ArrayList<>();
         List<MediaTransfer.Source> subtitles = new ArrayList<>();
         for (MediaTransfer.Source source : candidates)
@@ -816,33 +939,59 @@ public final class MainActivity extends Activity {
                 }
             }
             var choices = rank(videos, resolutions);
+            if (online) {
+                var unique = new LinkedHashMap<URI, VideoChoices.Option>();
+                for (var option : choices) unique.putIfAbsent(option.source().uri(), option);
+                choices = new ArrayList<>(unique.values());
+            }
+            var options = choices;
             runOnUiThread(() -> {
                 if (isDestroyed()) return;
-                download.setEnabled(!season.isRunning());
+                setMediaActionsEnabled(!season.isRunning());
                 if (currentPage != page || season.isRunning() || isFinishing() || !hasWindowFocus()) return;
-                if (choices.isEmpty()) {
+                if (options.isEmpty()) {
                     status.setText(guidance);
                     return;
                 }
-                status.setText("Choisis la résolution à télécharger.");
+                status.setText(online ? "Choisis le flux à visionner." : "Choisis la résolution à télécharger.");
                 Map<String, Integer> countsByQuality = new HashMap<>();
-                for (var choice : choices) countsByQuality.merge(choice.quality(), 1, Integer::sum);
-                String[] labels = new String[choices.size()];
-                for (int i = 0; i < choices.size(); i++) {
-                    var choice = choices.get(i);
-                    labels[i] = choice.quality();
-                    if (countsByQuality.get(choice.quality()) > 1) {
+                for (var choice : options) countsByQuality.merge(choice.quality(), 1, Integer::sum);
+                String[] labels = new String[options.size()];
+                for (int i = 0; i < options.size(); i++) {
+                    var choice = options.get(i);
+                    labels[i] = online && choice.master() ? "Qualité automatique · HLS" : choice.quality();
+                    if (online || countsByQuality.get(choice.quality()) > 1) {
                         labels[i] += " · " + choice.source().uri().getHost() + " · Source " + (i + 1);
                     }
                 }
                 new AlertDialog.Builder(this).setTitle(title)
                     .setItems(labels, (dialog, item) -> {
-                        var choice = choices.get(item);
-                        chooseSubtitles(title, choice,
-                            subtitlesFor(choice.source(), subtitles));
+                        var choice = options.get(item);
+                        if (online) launchWebPlayback(title, choice.source());
+                        else chooseSubtitles(title, choice, subtitlesFor(choice.source(), subtitles));
                     }).setNegativeButton("Annuler", null).show();
             });
         });
+    }
+
+    private void launchWebPlayback(String title, MediaTransfer.Source source) {
+        browser.evaluateJavascript("""
+            (() => {
+              const pause = (win, depth) => {
+                if (depth > 4) return;
+                try {
+                  win.document.querySelectorAll('video,audio').forEach(media => media.pause());
+                  for (let i = 0; i < Math.min(win.frames.length, 20); i++) pause(win.frames[i], depth+1);
+                } catch (_) {}
+              };
+              pause(window, 0);
+            })()
+            """, null);
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
+            WebViewCompat.setAudioMuted(browser, true);
+            mutedForPlayback = true;
+        }
+        PlaybackActivity.openStream(this, source, title);
     }
 
     private static List<MediaTransfer.Source> subtitlesFor(MediaTransfer.Source video,
@@ -933,7 +1082,7 @@ public final class MainActivity extends Activity {
         String userAgent = browser.getSettings().getUserAgentString();
         pendingSeasonReport = "";
         missingSeasonEpisodes = java.util.Collections.emptyList();
-        download.setEnabled(false);
+        setMediaActionsEnabled(false);
         seasonButton.setText("Arrêter la détection de la saison");
 
         season.start(catalog, chosen, new SeasonBatch.Listener() {
@@ -1034,7 +1183,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onFinished(int queued, List<SeasonBatch.Episode> failed, boolean cancelled) {
                 scanning = null;
-                download.setEnabled(true);
+                setMediaActionsEnabled(true);
                 seasonButton.setText("Télécharger des épisodes");
                 String summary = queued + (queued == 1 ? " épisode ajouté" : " épisodes ajoutés");
                 if (cancelled) summary += " · Détection arrêtée";
@@ -1155,7 +1304,17 @@ public final class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (DownloadService.OPEN_DOWNLOADS.equals(intent.getAction())) selectTab(Tab.TRANSFERS);
+        if (DownloadService.OPEN_DOWNLOADS.equals(intent.getAction())) {
+            selectTab(Tab.TRANSFERS);
+            return;
+        }
+        String destination = intentAddress(intent);
+        if (destination != null) {
+            selectTab(Tab.BROWSER);
+            hideBrowserKeyboard();
+            browser.requestFocus();
+            browser.loadUrl(destination);
+        }
     }
 
     @Override
@@ -1173,6 +1332,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (mutedForPlayback) {
+            WebViewCompat.setAudioMuted(browser, false);
+            mutedForPlayback = false;
+        }
         activityResumed = true;
         updateBrowserForTab();
         season.resume();
@@ -1205,6 +1368,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        adWorker.shutdownNow();
         season.cancel();
         qualityWorker.shutdownNow();
         library.close();

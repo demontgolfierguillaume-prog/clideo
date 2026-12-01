@@ -4,16 +4,23 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <application android:label="Clideo" android:icon="@mipmap/ic_clideo" android:usesCleartextTraffic="true"
+    <application android:label="${clideoLabel}" android:icon="@mipmap/ic_clideo" android:usesCleartextTraffic="true"
         android:allowBackup="false" android:theme="@style/Theme.Clideo">
         <service android:name="fr.video.mobile.DownloadService" android:exported="false"
             android:foregroundServiceType="dataSync" />
         <activity android:name="fr.video.mobile.PlaybackActivity" android:exported="false" />
+        <activity android:name="fr.video.mobile.StreamingSearchActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity android:name="fr.video.mobile.MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
     </application>
