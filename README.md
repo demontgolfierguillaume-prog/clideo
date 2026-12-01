@@ -13,6 +13,8 @@ Sur une page de saison Anime-Sama, **Télécharger des épisodes** permet de sé
 
 Glisse vers la gauche ou la droite pour parcourir les onglets. Dans **Téléchargements**, touche **Sélectionner** ou fais un appui long sur une vidéo pour en déplacer ou en supprimer plusieurs à la fois.
 
+La barre verte dans **Téléchargements** indique la progression de lecture. Touche une vidéo pour la reprendre à la dernière position enregistrée. Les vidéos terminées portent la mention **Vu**. Leur menu **⋮** permet aussi de les marquer comme vues ou de réinitialiser leur progression.
+
 Dans **Transferts**, suis la progression et mets chaque téléchargement en pause, reprends-le ou annule-le. Dans la bibliothèque, le menu **⋮** permet aussi de supprimer une vidéo et ses sous-titres associés après confirmation.
 
 Dans le lecteur, touche **Plein écran** pour passer en paysage. Tape deux fois à gauche ou à droite pour reculer ou avancer de cinq secondes. Touche l’image pour afficher les commandes et régler la vitesse.

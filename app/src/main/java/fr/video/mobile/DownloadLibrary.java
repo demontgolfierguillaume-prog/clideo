@@ -33,6 +33,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.IOException;
@@ -576,12 +577,39 @@ final class DownloadLibrary {
 
     private void videoActions(Entry entry) {
         if (deleting.contains(entry.uri())) return;
+        WatchHistory.State history = WatchHistory.read(context, entry.uri());
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        if (!history.watched()) {
+            labels.add("Marquer comme vu");
+            actions.add(() -> {
+                WatchHistory.complete(context, entry.uri(), history.durationMs());
+                adapter.notifyDataSetChanged();
+            });
+        } else {
+            labels.add("Marquer comme non vu");
+            actions.add(() -> {
+                WatchHistory.reset(context, entry.uri());
+                adapter.notifyDataSetChanged();
+            });
+        }
+        if (history.watched() || history.positionMs() > 0) {
+            labels.add("Recommencer");
+            actions.add(() -> {
+                if (history.watched()) WatchHistory.complete(context, entry.uri(), history.durationMs());
+                else WatchHistory.reset(context, entry.uri());
+                adapter.notifyDataSetChanged();
+                openEntry(entry);
+            });
+        }
+        List<Entry> onlyEntry = Collections.singletonList(entry);
+        labels.add("Déplacer vers un dossier");
+        actions.add(() -> chooseDestination(onlyEntry));
+        labels.add("Supprimer la vidéo");
+        actions.add(() -> confirmDeleteVideos(onlyEntry));
         new AlertDialog.Builder(context).setTitle(entry.title())
-            .setItems(new String[]{"Déplacer vers un dossier", "Supprimer la vidéo"}, (dialog, action) -> {
-                List<Entry> entries = Collections.singletonList(entry);
-                if (action == 0) chooseDestination(entries);
-                else confirmDeleteVideos(entries);
-            }).setNegativeButton("Annuler", null).show();
+            .setItems(labels.toArray(new String[0]), (dialog, action) -> actions.get(action).run())
+            .setNegativeButton("Annuler", null).show();
     }
 
     private void confirmDeleteVideos(List<Entry> entries) {
@@ -638,6 +666,7 @@ final class DownloadLibrary {
             }
         }
         changes.apply();
+        for (Uri uri : removed) WatchHistory.reset(context, uri);
         boolean subtitlesFailed = false;
         if (!removedSubtitles.isEmpty()) {
             try {
@@ -721,6 +750,15 @@ final class DownloadLibrary {
         return String.join(" · ", parts);
     }
 
+    private static String playbackTime(int millis) {
+        int seconds = millis / 1000;
+        int hours = seconds / 3600;
+        if (hours > 0) {
+            return String.format(Locale.ROOT, "%d:%02d:%02d", hours, seconds / 60 % 60, seconds % 60);
+        }
+        return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
+    }
+
     private TextView label(String value, int color, int size, boolean bold) {
         TextView label = new TextView(context);
         label.setText(value);
@@ -762,6 +800,8 @@ final class DownloadLibrary {
         private final ImageView preview;
         private final TextView title;
         private final TextView meta;
+        private final TextView watchStatus;
+        private final ProgressBar watchBar;
         private final Button menu;
         private final CheckBox checkbox;
 
@@ -802,6 +842,17 @@ final class DownloadLibrary {
             meta = label("", MUTED, 12, false);
             meta.setPadding(0, dp(4), 0, 0);
             copy.addView(meta);
+            watchStatus = label("", ACCENT, 12, true);
+            watchStatus.setPadding(0, dp(4), 0, 0);
+            copy.addView(watchStatus);
+            watchBar = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
+            watchBar.setMax(1000);
+            watchBar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+            watchBar.setProgressBackgroundTintList(ColorStateList.valueOf(0xff3a4b60));
+            watchBar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LayoutParams bar = new LayoutParams(-1, dp(4));
+            bar.topMargin = dp(4);
+            copy.addView(watchBar, bar);
             menu = action("⋮");
             card.addView(menu, new LayoutParams(dp(48), dp(48)));
             checkbox = new CheckBox(context);
@@ -809,9 +860,32 @@ final class DownloadLibrary {
             card.addView(checkbox, new LayoutParams(dp(48), dp(48)));
         }
 
+        private void bindHistory(Uri uri) {
+            WatchHistory.State history = WatchHistory.read(context, uri);
+            if (!history.watched() && history.positionMs() == 0) {
+                watchStatus.setVisibility(View.GONE);
+                watchBar.setVisibility(View.GONE);
+                return;
+            }
+
+            boolean resumable = history.positionMs() > 0;
+            String badge = history.watched() ? "Vu" : "";
+            if (resumable) {
+                String resume = "Reprendre à " + playbackTime(history.positionMs());
+                badge = history.watched() ? badge + " · " + resume : resume;
+            }
+            watchStatus.setText(badge);
+            watchStatus.setVisibility(View.VISIBLE);
+            int progress = resumable
+                ? (int) (1000L * history.positionMs() / history.durationMs()) : 1000;
+            watchBar.setProgress(progress);
+            watchBar.setVisibility(View.VISIBLE);
+        }
+
         void bind(Entry entry) {
             title.setText(entry.title());
             meta.setText(details(entry));
+            bindHistory(entry.uri());
             boolean available = !deleting.contains(entry.uri());
             card.setOnClickListener(view -> openEntry(entry));
             card.setOnLongClickListener(view -> {

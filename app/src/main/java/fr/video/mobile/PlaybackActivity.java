@@ -55,6 +55,9 @@ import java.util.regex.Pattern;
 public final class PlaybackActivity extends Activity {
     private static final int MAX_SUBTITLE_BYTES = 2 * 1024 * 1024;
     private static final int SKIP_MILLIS = 5000;
+    private static final int HISTORY_INTERVAL_MILLIS = 5000;
+    private static final int MIN_REPLAY_MILLIS = 2000;
+    private static final int SEEK_TOLERANCE_MILLIS = 1000;
     private static final float[] SPEEDS = {0.75f, 1f, 1.25f, 1.5f, 2f};
     private static final String[] SPEED_LABELS = {"0,75×", "1×", "1,25×", "1,5×", "2×"};
     private static final Pattern SRT_TIME = Pattern.compile(
@@ -68,6 +71,7 @@ public final class PlaybackActivity extends Activity {
         @Override
         public void run() {
             updateTimeline();
+            saveHistoryPeriodically();
             clock.postDelayed(this, 300);
         }
     };
@@ -94,6 +98,8 @@ public final class PlaybackActivity extends Activity {
     private int appliedSpeedIndex = 1;
     private int pendingSeek = -1;
     private long pendingSeekTime;
+    private long lastHistoryCheck;
+    private int savedHistoryPosition;
     private int skipDelta;
     private long skipTime;
     private boolean fullscreen;
@@ -101,6 +107,9 @@ public final class PlaybackActivity extends Activity {
     private boolean prepared;
     private boolean resumed;
     private boolean seeking;
+    private boolean historySeekPending;
+    private boolean completedPlayback;
+    private boolean waitingForReplay;
     private boolean playWhenReady = true;
     private boolean externalSubtitleAdded;
     private byte[] subtitleData;
@@ -127,6 +136,14 @@ public final class PlaybackActivity extends Activity {
             playWhenReady = state.getBoolean("playing", true);
             fullscreen = state.getBoolean("fullscreen");
             speedIndex = state.getInt("speed", 1);
+            savedHistoryPosition = state.getInt("historyPosition");
+            completedPlayback = state.getBoolean("completedPlayback");
+            waitingForReplay = state.getBoolean("waitingForReplay");
+        } else {
+            WatchHistory.State history = WatchHistory.read(this, uri);
+            position = history.positionMs();
+            savedHistoryPosition = position;
+            waitingForReplay = history.watched() && position == 0;
         }
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -212,6 +229,9 @@ public final class PlaybackActivity extends Activity {
         header.addView(fullscreenButton);
         video.setOnPreparedListener(player -> {
             this.player = player;
+            player.setOnSeekCompleteListener(seekingPlayer -> {
+                if (seekingPlayer == this.player && nearRequestedSeek()) historySeekPending = false;
+            });
             appliedSpeedIndex = 1;
             prepared = true;
             timeline.setMax(Math.max(1, video.getDuration()));
@@ -231,6 +251,11 @@ public final class PlaybackActivity extends Activity {
         video.setOnCompletionListener(player -> {
             playWhenReady = false;
             pendingSeek = -1;
+            historySeekPending = false;
+            completedPlayback = true;
+            waitingForReplay = true;
+            savedHistoryPosition = 0;
+            WatchHistory.complete(this, uri, video.getDuration());
             updateTimeline();
             setControlsVisible(true);
         });
@@ -313,12 +338,14 @@ public final class PlaybackActivity extends Activity {
             if (!prepared) return;
             playWhenReady = !video.isPlaying();
             if (playWhenReady) {
-                if (video.getDuration() > 0 && video.getCurrentPosition() >= video.getDuration()) {
+                if (completedPlayback || (video.getDuration() > 0
+                        && video.getCurrentPosition() >= video.getDuration())) {
                     seekTo(0);
                 }
                 startVideo();
             } else {
                 video.pause();
+                saveHistory();
             }
             updateTimeline();
             scheduleHideControls();
@@ -419,6 +446,8 @@ public final class PlaybackActivity extends Activity {
     private void seekTo(int target) {
         pendingSeek = Math.max(0, Math.min(target, video.getDuration()));
         pendingSeekTime = SystemClock.uptimeMillis();
+        historySeekPending = true;
+        if (pendingSeek < video.getDuration()) completedPlayback = false;
         video.seekTo(pendingSeek);
         updateTimeline();
     }
@@ -426,6 +455,41 @@ public final class PlaybackActivity extends Activity {
     private int playbackPosition() {
         if (pendingSeek >= 0 && SystemClock.uptimeMillis() - pendingSeekTime < 500) return pendingSeek;
         return video.getCurrentPosition();
+    }
+
+    private boolean nearRequestedSeek() {
+        return pendingSeek >= 0
+            && Math.abs((long) video.getCurrentPosition() - pendingSeek) <= SEEK_TOLERANCE_MILLIS;
+    }
+
+    private int historyPosition() {
+        // A slow seek may outlive the timeline preview. Keep its target if the player still reports
+        // the old position when the user closes or rotates the screen.
+        if (historySeekPending) {
+            long elapsedSinceSeek = SystemClock.uptimeMillis() - pendingSeekTime;
+            if (elapsedSinceSeek >= 2500 || elapsedSinceSeek >= 500 && nearRequestedSeek()) {
+                historySeekPending = false;
+            }
+        }
+        return historySeekPending ? pendingSeek : video.getCurrentPosition();
+    }
+
+    private void saveHistoryPeriodically() {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastHistoryCheck < HISTORY_INTERVAL_MILLIS) return;
+        lastHistoryCheck = now;
+        if (prepared && !seeking && video.isPlaying()) saveHistory();
+    }
+
+    private void saveHistory() {
+        if (!prepared || completedPlayback) return;
+        int length = video.getDuration();
+        int current = historyPosition();
+        if (length <= 0 || current >= length || current == savedHistoryPosition
+                || (waitingForReplay && current < MIN_REPLAY_MILLIS)) return;
+        WatchHistory.save(this, uri, current, length);
+        savedHistoryPosition = current;
+        waitingForReplay = false;
     }
 
     private void skip(int delta) {
@@ -492,6 +556,7 @@ public final class PlaybackActivity extends Activity {
         if (video == null) return;
         prepared = false;
         pendingSeek = -1;
+        historySeekPending = false;
         externalSubtitleAdded = false;
         subtitleData = null;
         message.setText("Ouverture de la vidéo…");
@@ -519,6 +584,7 @@ public final class PlaybackActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        lastHistoryCheck = SystemClock.uptimeMillis();
         if (prepared && playWhenReady) startVideo();
         if (video != null) clock.post(tick);
         scheduleHideControls();
@@ -530,7 +596,8 @@ public final class PlaybackActivity extends Activity {
         clock.removeCallbacks(tick);
         clock.removeCallbacks(hideControls);
         if (prepared) {
-            position = playbackPosition();
+            position = historyPosition();
+            saveHistory();
             video.pause();
         }
         super.onPause();
@@ -548,10 +615,13 @@ public final class PlaybackActivity extends Activity {
 
     @Override
     protected void onSaveInstanceState(Bundle state) {
-        state.putInt("position", prepared ? playbackPosition() : position);
+        state.putInt("position", prepared ? historyPosition() : position);
         state.putBoolean("playing", playWhenReady);
         state.putBoolean("fullscreen", fullscreen);
         state.putInt("speed", speedIndex);
+        state.putInt("historyPosition", savedHistoryPosition);
+        state.putBoolean("completedPlayback", completedPlayback);
+        state.putBoolean("waitingForReplay", waitingForReplay);
         super.onSaveInstanceState(state);
     }
 
