@@ -18,6 +18,7 @@ let lastPosition = 0;
 let searchVersion = 0;
 let refreshVersion = 0;
 let toastTimer;
+let resolveModal;
 const selection = new Set();
 const activeJobs = new Set(['queued', 'downloading', 'paused']);
 const languages = new Intl.DisplayNames(['fr'], { type: 'language' });
@@ -100,21 +101,19 @@ function modal(title, content, confirm = 'Valider') {
   $('modal-title').textContent = title;
   $('modal-body').replaceChildren(...content);
   $('modal-confirm').textContent = confirm;
-  dialog.returnValue = '';
   dialog.showModal();
   updateViewport();
-  return new Promise(resolve => dialog.addEventListener('close', () => {
-    updateViewport();
-    resolve(dialog.returnValue === 'confirm');
-  }, { once: true }));
+  return new Promise(resolve => { resolveModal = resolve; });
 }
 
-function closeModal() {
+function closeModal(confirmed = false) {
   const dialog = $('modal');
-  if (!dialog.open) return Promise.resolve();
-  const closed = new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+  if (!dialog.open) return;
+  const resolve = resolveModal;
+  resolveModal = null;
   dialog.close();
-  return closed;
+  updateViewport();
+  resolve?.(confirmed);
 }
 
 function updateBrowser(value) {
@@ -162,8 +161,8 @@ async function showMedia(item) {
   const text = node('p', metadata([item.height && `${item.height}p`, new URL(item.url).hostname]), 'muted');
   const options = [text];
   if (qualities.length) options.push(select);
-  if (item.kind !== 'dash') options.push(button('Visionner la vidéo', async () => {
-    await closeModal();
+  if (item.kind !== 'dash') options.push(button('Visionner la vidéo', () => {
+    closeModal();
     return openPlayer('online', select.value);
   }));
   if (await modal(title, options, 'Télécharger la vidéo')) await queue(select.value);
@@ -291,16 +290,16 @@ async function refreshLibrary() {
 
 async function fileMenu(item) {
   const options = [
-    button('Déplacer', async () => { await closeModal(); return moveFiles([item.id]); }),
-    button('Supprimer', async () => { await closeModal(); return removeFiles([item.id]); }),
+    button('Déplacer', () => { closeModal(); return moveFiles([item.id]); }),
+    button('Supprimer', () => { closeModal(); return removeFiles([item.id]); }),
     button(item.history?.watched ? 'Réinitialiser la progression' : 'Marquer comme vu', async () => {
-      $('modal').close();
+      closeModal();
       await api.library(item.history?.watched ? 'reset' : 'watched', item.id);
       await refreshLibrary();
     }),
   ];
   if (item.history?.position && !item.history.watched) options.push(button('Réinitialiser la progression', async () => {
-    $('modal').close();
+    closeModal();
     await api.library('reset', item.id);
     await refreshLibrary();
   }));
@@ -395,6 +394,14 @@ function submit(id, callback) {
 }
 
 tabs.forEach(tab => tab.addEventListener('click', () => showTab(tab.dataset.tab)));
+$('modal-form').addEventListener('submit', event => {
+  event.preventDefault();
+  closeModal(event.submitter?.value === 'confirm');
+});
+$('modal').addEventListener('cancel', event => {
+  event.preventDefault();
+  closeModal();
+});
 new ResizeObserver(updateViewport).observe(viewport);
 window.addEventListener('resize', updateViewport);
 submit('address-form', async () => {

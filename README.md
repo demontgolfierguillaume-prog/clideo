@@ -4,7 +4,7 @@ Application Android et Windows pour détecter une vidéo pendant la lecture, la 
 
 ## Version Windows
 
-Télécharge [l’installateur Windows 10 et 11 x64](https://github.com/demontgolfierguillaume-prog/clideo/releases/tag/windows-v1.0.0). L’installateur n’a pas de signature Authenticode. Les vidéos sont enregistrées dans **Téléchargements → Clideo**. Le code Windows se trouve dans `desktop/`.
+Télécharge [l’installateur Windows 10 et 11 x64](https://github.com/demontgolfierguillaume-prog/clideo/releases/tag/windows-v1.0.1). L’installateur n’a pas de signature Authenticode. Les vidéos sont enregistrées dans **Téléchargements → Clideo**. Le code Windows se trouve dans `desktop/`.
 
 - **Naviguer** ouvre une page ou une recherche web dans le navigateur intégré. Lance la vidéo, puis choisis un flux détecté pour le visionner ou le télécharger. Sur une page de saison Anime-Sama compatible, tu peux choisir plusieurs épisodes et une résolution maximale.
 - **Recherche** affiche les fichiers MP4 et WebM vérifiés du catalogue partagé, de Wikimedia Commons et d’Internet Archive. Le titre peut contenir des fautes simples et tu peux filtrer par langue audio. Le bouton Netflix ouvre la recherche de la plateforme dans le navigateur.
