@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src clideo-media:; media-src clideo-media: blob:; worker-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Clideo</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="../node_modules/hls.js/dist/hls.min.js"></script>
+  <script defer src="ui.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><img src="clideo.png" width="35" height="35" alt=""> Clideo</div>
+    <nav aria-label="Navigation principale">
+      <button data-tab="browser" aria-current="page"><span aria-hidden="true">◈</span> Naviguer</button>
+      <button data-tab="search"><span aria-hidden="true">⌕</span> Recherche</button>
+      <button data-tab="library"><span aria-hidden="true">▤</span> Bibliothèque</button>
+      <button data-tab="jobs"><span aria-hidden="true">↓</span> Transferts <span id="job-count"></span></button>
+    </nav>
+  </aside>
+  <main>
+    <section id="browser" class="page browser-page">
+      <div class="top">
+        <div><h1>Naviguer</h1><p>Ouvre une page et démarre sa vidéo pour détecter les flux.</p></div>
+        <div class="tools"><label class="toggle"><input id="ads" type="checkbox" checked> Bloqueur de pubs</label><button id="site-ads" hidden>Autoriser ce site</button></div>
+      </div>
+      <form id="address-form" class="command">
+        <button type="button" class="square" id="back" aria-label="Retour">←</button>
+        <button type="button" class="square" id="forward" aria-label="Suivant">→</button>
+        <button type="button" class="square" id="reload" aria-label="Actualiser">↻</button>
+        <input id="address" type="text" placeholder="Adresse ou recherche web" aria-label="Adresse ou recherche web" required>
+        <button class="primary">Ouvrir</button>
+      </form>
+      <div class="browser-content">
+        <div id="viewport" aria-label="Navigateur intégré"><div id="browser-empty" class="empty">Saisis une adresse ou des mots-clés.</div></div>
+        <aside class="detected" aria-label="Flux détectés">
+          <div class="heading"><h2>Flux détectés</h2><button class="compact" id="scan">Analyser</button></div>
+          <p id="detection-status" class="muted">Aucun flux pour le moment.</p>
+          <div id="media"></div>
+          <button id="episodes">Télécharger des épisodes</button>
+          <p id="batch-status" role="status" hidden></p>
+          <button id="cancel-batch" hidden>Arrêter le lot</button>
+        </aside>
+      </div>
+    </section>
+    <section id="search" class="page" hidden>
+      <div class="top"><div><h1>Recherche</h1><p>Films et séries disponibles en téléchargement direct.</p></div></div>
+      <form id="search-form" class="command search-form">
+        <label>Titre<input id="query" type="search" placeholder="Titre, avec ou sans année" maxlength="200" required></label>
+        <label>Langue audio<select id="language"><option value="">Toutes</option><option value="fr">Français</option><option value="en">Anglais</option><option value="ja">Japonais</option><option value="de">Allemand</option><option value="es">Espagnol</option><option value="it">Italien</option><option value="pt">Portugais</option><option value="zxx">Sans dialogue</option></select></label>
+        <button class="primary">Chercher</button>
+        <button type="button" id="netflix" hidden>Rechercher sur Netflix</button>
+      </form>
+      <p id="search-status" class="muted" role="status"></p>
+      <div id="results" class="list"></div>
+    </section>
+    <section id="library" class="page" hidden>
+      <div class="top"><div><h1>Bibliothèque</h1><p>Lis et organise les vidéos enregistrées sur ce PC.</p></div><div class="tools">
+        <button id="open-folder">Ouvrir dans l’Explorateur</button><button id="new-folder" class="primary">+ Dossier</button>
+      </div></div>
+      <div class="command"><label for="folder">Dossier</label><select id="folder"></select><button id="select-all">Tout sélectionner</button><button id="bulk-move" disabled>Déplacer</button><button id="bulk-remove" disabled>Supprimer</button></div>
+      <p id="library-status" class="muted" role="status"></p>
+      <div id="files" class="list"></div>
+    </section>
+    <section id="jobs" class="page" hidden>
+      <div class="top"><div><h1>Transferts</h1><p>Suis la progression de tes téléchargements.</p></div></div>
+      <div id="transfers" class="list"></div>
+    </section>
+    <section id="player" class="page" hidden>
+      <div class="top"><div><button id="close-player">← Retour</button><h1 id="player-title">Lecteur</h1></div></div>
+      <div class="player-screen"><video id="video" controls crossorigin="anonymous" playsinline preload="auto" tabindex="0"></video></div>
+      <div class="command player-controls"><button id="rewind">− 5 s</button><button id="advance">+ 5 s</button><label for="speed">Vitesse</label><select id="speed"><option value="0.5">0,5×</option><option value="0.75">0,75×</option><option value="1" selected>1×</option><option value="1.25">1,25×</option><option value="1.5">1,5×</option><option value="2">2×</option></select><button id="fullscreen">Plein écran</button></div>
+      <p id="playback-status" class="muted" role="status"></p>
+    </section>
+  </main>
+  <dialog id="modal"><form id="modal-form" method="dialog"><h2 id="modal-title"></h2><div id="modal-body"></div><div class="tools"><button value="cancel" formnovalidate>Annuler</button><button id="modal-confirm" class="primary" value="confirm">Valider</button></div></form></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,8 +1,23 @@
 # Clideo
 
-Application Android pour détecter une vidéo pendant la lecture et l’enregistrer sur le téléphone.
+Application Android et Windows pour détecter une vidéo pendant la lecture, la visionner et l’enregistrer.
 
-## Utilisation
+## Version Windows
+
+Télécharge [l’installateur Windows 10 et 11 x64](https://github.com/demontgolfierguillaume-prog/clideo/releases/tag/windows-v1.0.0). L’installateur n’a pas de signature Authenticode. Les vidéos sont enregistrées dans **Téléchargements → Clideo**. Le code Windows se trouve dans `desktop/`.
+
+- **Naviguer** ouvre une page ou une recherche web dans le navigateur intégré. Lance la vidéo, puis choisis un flux détecté pour le visionner ou le télécharger. Sur une page de saison Anime-Sama compatible, tu peux choisir plusieurs épisodes et une résolution maximale.
+- **Recherche** affiche les fichiers MP4 et WebM vérifiés du catalogue partagé, de Wikimedia Commons et d’Internet Archive. Le titre peut contenir des fautes simples et tu peux filtrer par langue audio. Le bouton Netflix ouvre la recherche de la plateforme dans le navigateur.
+- **Bibliothèque** organise les fichiers locaux et leurs sous-titres par dossier. Le lecteur reprend la dernière position enregistrée et permet de régler la vitesse, de passer en plein écran ou de sauter cinq secondes.
+- **Transferts** gère deux téléchargements à la fois. Si tu fermes la fenêtre pendant un transfert, Clideo reste dans la zone de notification. Un transfert direct reprend au dernier octet lorsque le serveur fournit un validateur et accepte les requêtes par plages. Un flux HLS ou DASH reprend en réassemblant la vidéo depuis le début.
+
+La lecture en ligne prend en charge MP4, WebM et HLS compatibles avec le lecteur Windows. Le téléchargement prend aussi en charge certains flux HLS et DASH à la demande sans protection. La récupération expérimentale des pistes YouTube séparées est propre à Android. Le bloqueur filtre les domaines publicitaires et les fenêtres surgissantes, avec une exception par site. Les annonces intégrées au flux restent possibles.
+
+Pour lancer la version de développement, installe Node.js 24 et exécute `npm ci` puis `npm start` dans `desktop/`. Exécute `npm run dist` sous Windows x64 pour générer l’installateur dans `desktop/dist/`.
+
+Clideo Windows utilise [Electron](https://github.com/electron/electron), [hls.js](https://github.com/video-dev/hls.js) et le binaire indépendant FFmpeg fourni par [ffmpeg-static](https://github.com/eugeneware/ffmpeg-static). La notice et la licence du binaire sont fournies avec l’application dans `resources/app.asar.unpacked/node_modules/ffmpeg-static/`. Le [code source de FFmpeg utilisé pour ce binaire Windows](https://github.com/FFmpeg/FFmpeg/commit/e38092ef93) est disponible sous GPL v3.
+
+## Utilisation sur Android
 
 1. Dans **Naviguer**, tape le nom d’un site, des mots-clés ou une adresse. Les mots-clés ouvrent une recherche Google dans Clideo. Ouvre le résultat de ton choix puis lance la vidéo.
 2. Touche **Télécharger la vidéo**. Choisis la résolution parmi celles que le lecteur expose. Certains lecteurs ne proposent qu’une seule qualité ou une résolution inconnue.

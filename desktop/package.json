@@ -1,0 +1,35 @@
+{
+  "name": "clideo-desktop",
+  "version": "1.0.0",
+  "description": "Clideo pour Windows",
+  "author": "Clideo",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win nsis --x64 --publish never"
+  },
+  "dependencies": {
+    "ffmpeg-static": "5.3.0",
+    "hls.js": "1.7.4"
+  },
+  "devDependencies": {
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "fr.video.clideo.desktop",
+    "productName": "Clideo",
+    "artifactName": "Clideo-Windows-${version}-${arch}.${ext}",
+    "directories": { "output": "dist" },
+    "files": ["*.cjs", "ui/**/*", "package.json"],
+    "extraResources": [{
+      "from": "../app/src/main/assets",
+      "to": "shared",
+      "filter": ["streaming-catalog.json"]
+    }],
+    "asarUnpack": ["node_modules/ffmpeg-static/ffmpeg.exe*"],
+    "win": { "icon": "ui/clideo.png", "signExecutable": false },
+    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true }
+  }
+}
